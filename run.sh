@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+set -euo pipefail
+project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export PYTHONPATH="$project_root:/usr/lib/python3/dist-packages${PYTHONPATH:+:$PYTHONPATH}"
+cd "$project_root"
+
+case "${1:-}" in
+  probe|snapshot|capture)
+    exec /usr/bin/python3 -m calibration_system.camera.hikrobot_capture "$@"
+    ;;
+  preview)
+    shift
+    exec /usr/bin/python3 -m calibration_system.camera.live_preview "$@"
+    ;;
+  gui)
+    shift
+    exec /usr/bin/python3 -m calibration_system.ui.main_window "$@"
+    ;;
+  stereo)
+    shift
+    exec /usr/bin/python3 -m calibration_system.camera.stereo_calibration "$@"
+    ;;
+  calibrate)
+    shift
+    exec /usr/bin/python3 -m calibration_system.camera.intrinsic_calibration "$@"
+    ;;
+  distance)
+    shift
+    exec /usr/bin/python3 -m calibration_system.camera.board_distance "$@"
+    ;;
+  mvs)
+    shift
+    mvs_root="${MVS_ROOT:-$HOME/.local/opt/MVS-5.0.1}"
+    export MVCAM_SDK_PATH="$mvs_root"
+    export MVCAM_COMMON_RUNENV="$mvs_root/lib"
+    export MVCAM_SOFTWARE_LIBENV="$mvs_root/lib"
+    export MVCAM_GENICAM_CLPROTOCOL="$mvs_root/lib/CLProtocol"
+    export LD_LIBRARY_PATH="$mvs_root/bin:$mvs_root/lib/64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    export QT_QPA_PLATFORM_PLUGIN_PATH="$mvs_root/bin/QtPlugins/platforms"
+    cd "$mvs_root/bin"
+    exec ./MVS -platform xcb "$@"
+    ;;
+  *)
+    echo "Usage: $0 {probe|snapshot|preview|gui|stereo|capture|calibrate|distance|mvs} [options]" >&2
+    exit 2
+    ;;
+esac

@@ -1,0 +1,19 @@
+parent_frame: calibration_frame
+child_frame: continental
+translation_m:
+  x: -0.188022443
+  y: 0.277173727
+  z: 0.861568803
+quaternion_xyzw:
+  x: 0.013206093
+  y: -0.023420923
+  z: -0.018251708
+  w: 0.999471828
+rotation_matrix:
+  - [0.998236671, 0.035865539, -0.047299174]
+  - [-0.037102734, 0.998984949, -0.025543292]
+  - [0.046335039, 0.027253179, 0.998554119]
+calibration_rms_m: 0.282295062
+validation_rms_m: None
+static_transform_publisher: >-
+  ros2 run tf2_ros static_transform_publisher --x -0.188022443 --y 0.277173727 --z 0.861568803 --qx 0.013206093 --qy -0.023420923 --qz -0.018251708 --qw 0.999471828 --frame-id calibration_frame --child-frame-id continental

@@ -1,0 +1,17 @@
+__pycache__/
+*.pyc
+.venv/
+*.log
+*.tmp
+MvSdkLog/
+results/**/detected_corners/
+
+# Local sensor datasets and large source archives
+data/camera/archives/
+
+# Raw sensor captures stay in local/NAS storage, not ordinary Git.
+data/**/*.png
+data/**/*.jpg
+data/**/*.jpeg
+data/**/*.db3
+data/**/frame_*.json

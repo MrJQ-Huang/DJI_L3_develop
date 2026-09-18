@@ -1,0 +1,47 @@
+{
+  "created_at": "2026-09-18T17:15:49",
+  "transform": "calibration_frame_from_continental",
+  "parent_frame": "calibration_frame",
+  "child_frame": "continental",
+  "equation": "p_parent = R_parent_child * p_child + t_parent_child",
+  "rotation_matrix": [
+    [
+      0.9982366709759719,
+      0.03586553865848369,
+      -0.04729917394146964
+    ],
+    [
+      -0.03710273423031932,
+      0.9989849485079785,
+      -0.02554329201856744
+    ],
+    [
+      0.04633503891703211,
+      0.027253179470445883,
+      0.9985541189025805
+    ]
+  ],
+  "translation_m": [
+    -0.1880224426700039,
+    0.27717372702168996,
+    0.8615688033873079
+  ],
+  "rpy_deg": [
+    1.5633650627506983,
+    -2.655753040778683,
+    -2.1286053910785223
+  ],
+  "quaternion_xyzw": [
+    0.013206092963223906,
+    -0.023420923494953394,
+    -0.01825170826682894,
+    0.9994718278153881
+  ],
+  "calibration_points": 7,
+  "validation_points": 0,
+  "calibration_rms_m": 0.2822950621680561,
+  "calibration_max_m": 0.5491933961071289,
+  "validation_rms_m": null,
+  "validation_max_m": null,
+  "source_csv": "/home/zgx/Desktop/radar_bags/calibration/radar_calibration_points.csv"
+}
