@@ -8,8 +8,10 @@ from ctypes import c_bool
 import csv
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 import shlex
+import signal
 import sys
 import time
 
@@ -522,6 +524,8 @@ class JointCalibrationWindow(QMainWindow):
         self.calibration_process = None
         self.calibration_output = None
         self.stereo_dialog = None
+        self.radar_probe_process = None
+        self.radar_driver_process = None
         self.radar_process = None
         self.radar_reacquire_process = None
         self.radar_buffer = ""
@@ -783,6 +787,7 @@ class JointCalibrationWindow(QMainWindow):
                 self.camera_combo.setCurrentIndex(index)
                 self.connect_camera()
         self.update_controls()
+        QTimer.singleShot(0, lambda: self.start_radar(auto=True))
 
     def set_status(self, message):
         self.status_label.setText(message)
@@ -801,9 +806,6 @@ class JointCalibrationWindow(QMainWindow):
         self.page_subtitle.setText(subtitles[index])
         for page, button in enumerate(self.page_buttons):
             button.setChecked(page == index)
-        if index == 1 and (self.radar_process is None or
-                           self.radar_process.state() == QProcess.NotRunning):
-            self.start_radar()
 
     def choose_radar_points_file(self):
         current = self.args.radar_points.expanduser().resolve()
@@ -831,19 +833,68 @@ class JointCalibrationWindow(QMainWindow):
         self.set_status(f"已切换点位文件：{selected}")
 
     def toggle_radar(self):
-        running = (self.radar_process is not None and
-                   self.radar_process.state() != QProcess.NotRunning)
+        running = any(process is not None and process.state() != QProcess.NotRunning
+                      for process in (self.radar_probe_process, self.radar_driver_process,
+                                      self.radar_process))
         if running:
             self.stop_radar()
         else:
             self.start_radar()
 
-    def start_radar(self):
+    def start_radar(self, auto=False):
         workspace = self.args.radar_workspace.expanduser().resolve()
         setup = workspace / "install" / "setup.bash"
+        launcher = workspace / "scripts" / "start_calibration.sh"
         if not setup.is_file():
             self.set_status(f"Nebula 工作空间尚未构建：{setup}")
             return
+        if not launcher.is_file():
+            self.set_status(f"雷达启动脚本不存在：{launcher}")
+            return
+        if self.radar_probe_process is not None:
+            return
+        self.radar_probe_process = QProcess(self)
+        self.radar_probe_process.setProperty("automatic", auto)
+        self.radar_probe_process.setProcessChannelMode(QProcess.MergedChannels)
+        self.radar_probe_process.finished.connect(self.radar_probe_finished)
+        self.radar_probe_process.start("ping", ["-c", "3", "-W", "1", "10.13.1.113"])
+        self.radar_page.connect_button.setEnabled(False)
+        self.radar_page.connect_button.setText("检测雷达…")
+        self.radar_page.values.setText("正在检测 ARS548 10.13.1.113…")
+
+    def radar_probe_finished(self, exit_code, _status):
+        process = self.radar_probe_process
+        automatic = bool(process.property("automatic")) if process is not None else False
+        self.radar_probe_process = None
+        self.radar_page.connect_button.setEnabled(True)
+        if exit_code != 0:
+            self.radar_page.connect_button.setText("启动雷达驱动")
+            self.radar_page.values.setText("ARS548 未连接；相机功能不受影响")
+            self.set_status("未检测到 ARS548，已跳过毫米波驱动启动"
+                            if automatic else "ARS548 10.13.1.113 不可达，请检查供电与网络")
+            return
+        self.launch_radar_stack()
+
+    def launch_radar_stack(self):
+        workspace = self.args.radar_workspace.expanduser().resolve()
+        launcher = workspace / "scripts" / "start_calibration.sh"
+        self.radar_driver_process = QProcess(self)
+        self.radar_driver_process.setProcessChannelMode(QProcess.MergedChannels)
+        self.radar_driver_process.readyReadStandardOutput.connect(self.drain_radar_driver_output)
+        self.radar_driver_process.finished.connect(self.radar_driver_finished)
+        self.radar_driver_process.errorOccurred.connect(self.radar_driver_error)
+        self.radar_driver_process.start("setsid", [str(launcher)])
+        self.radar_page.connect_button.setText("停止雷达驱动")
+        self.radar_page.values.setText("正在启动 Nebula 与角反检测…")
+        self.set_status("已检测到 ARS548，正在启动毫米波驱动")
+        QTimer.singleShot(1500, self.start_radar_bridge)
+
+    def start_radar_bridge(self):
+        if (self.radar_driver_process is None or
+                self.radar_driver_process.state() == QProcess.NotRunning):
+            return
+        workspace = self.args.radar_workspace.expanduser().resolve()
+        setup = workspace / "install" / "setup.bash"
         command = (
             "source /opt/ros/humble/setup.bash && "
             f"source {shlex.quote(str(setup))} && "
@@ -855,9 +906,24 @@ class JointCalibrationWindow(QMainWindow):
         self.radar_process.finished.connect(self.radar_finished)
         self.radar_process.errorOccurred.connect(self.radar_error)
         self.radar_process.start("/bin/bash", ["-lc", command])
-        self.radar_page.connect_button.setText("断开雷达显示")
         self.radar_page.values.setText("正在等待角反 Marker…")
         self.set_status("正在连接 /radar/calibration/corner_reflector")
+
+    def drain_radar_driver_output(self):
+        if self.radar_driver_process is not None:
+            self.radar_driver_process.readAllStandardOutput()
+
+    def radar_driver_finished(self, exit_code, _status):
+        self.radar_driver_process = None
+        if self.radar_process is not None and self.radar_process.state() != QProcess.NotRunning:
+            self.radar_process.terminate()
+        if exit_code != 0:
+            self.set_status(f"毫米波驱动异常退出，退出码 {exit_code}")
+        self.radar_page.connect_button.setText("启动雷达驱动")
+
+    def radar_driver_error(self, _error):
+        if self.radar_driver_process is not None:
+            self.set_status(f"毫米波驱动启动失败：{self.radar_driver_process.errorString()}")
 
     def reacquire_radar_target(self):
         setup = self.args.radar_workspace.expanduser().resolve() / "install" / "setup.bash"
@@ -904,18 +970,34 @@ class JointCalibrationWindow(QMainWindow):
             self.set_status("重新捕获失败；请确认角反节点和服务正在运行")
 
     def stop_radar(self):
-        if self.radar_process is not None and self.radar_process.state() != QProcess.NotRunning:
-            self.radar_process.terminate()
-            if not self.radar_process.waitForFinished(1500):
-                self.radar_process.kill()
-                self.radar_process.waitForFinished(500)
+        for process in (self.radar_probe_process, self.radar_process):
+            if process is not None and process.state() != QProcess.NotRunning:
+                process.terminate()
+                if not process.waitForFinished(2000):
+                    process.kill()
+                    process.waitForFinished(500)
+        driver = self.radar_driver_process
+        if driver is not None and driver.state() != QProcess.NotRunning:
+            try:
+                os.killpg(int(driver.processId()), signal.SIGTERM)
+            except (ProcessLookupError, PermissionError):
+                driver.terminate()
+            if not driver.waitForFinished(3000):
+                try:
+                    os.killpg(int(driver.processId()), signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    driver.kill()
+                driver.waitForFinished(500)
+        self.radar_probe_process = None
         self.radar_process = None
+        self.radar_driver_process = None
         self.radar_buffer = ""
         self.radar_detection = None
         self.radar_page.view.set_detection(None)
         self.radar_page.values.setText("尚未连接 /radar/calibration/corner_reflector")
         self.radar_page.record_button.setEnabled(False)
-        self.radar_page.connect_button.setText("连接雷达显示")
+        self.radar_page.connect_button.setEnabled(True)
+        self.radar_page.connect_button.setText("启动雷达驱动")
 
     def read_radar_output(self):
         if self.radar_process is None:
@@ -932,8 +1014,11 @@ class JointCalibrationWindow(QMainWindow):
                 continue
             if not isinstance(data, dict) or "detected" not in data:
                 continue
+            first_detection = self.radar_detection is None and bool(data["detected"])
             self.radar_detection = data if data["detected"] else None
             if data["detected"]:
+                if first_detection:
+                    self.set_status("ARS548 驱动已启动，角反数据正常")
                 self.radar_samples.append(data)
             self.radar_page.view.set_detection(data)
             self.radar_page.record_button.setEnabled(bool(data["detected"]))
@@ -958,9 +1043,8 @@ class JointCalibrationWindow(QMainWindow):
             self.log.appendPlainText(output)
 
     def radar_finished(self, exit_code, _status):
-        self.radar_page.connect_button.setText("连接雷达显示")
         self.radar_page.record_button.setEnabled(False)
-        if exit_code != 0:
+        if exit_code != 0 and self.radar_driver_process is not None:
             self.set_status(f"雷达显示进程已退出，退出码 {exit_code}")
 
     def radar_error(self, _error):

@@ -10,6 +10,8 @@ if [[ ! -f "$setup" ]]; then
   exit 1
 fi
 
+"$workspace/scripts/check_network.sh"
+
 set +u
 source /opt/ros/humble/setup.bash
 source "$setup"

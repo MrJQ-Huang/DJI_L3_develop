@@ -36,6 +36,14 @@ MVS 是闭源 SDK，二进制不进入 Git；可链接系统安装，或将获�
 
 ## 运行
 
+首次可安装桌面图标：
+
+```bash
+./scripts/install_desktop_launcher.sh
+```
+
+之后可直接双击桌面的“空地感知联合调试系统”。GUI 会自动检测 `10.13.1.113`：ARS548 在线时启动 Nebula 和角反节点，不在线时跳过雷达驱动，相机功能仍可使用。毫米波页的按钮可手动重试或停止整套雷达进程。
+
 先验证硬件：
 
 ```bash
@@ -93,6 +101,7 @@ tests/                纯软件自动测试
 python3 -m compileall -q calibration_system
 python3 -m unittest discover -s tests -v
 bash -n run.sh drivers/hikrobot_mvs/scripts/*.sh drivers/ars548_nebula/scripts/*.sh
+bash -n scripts/*.sh
 ```
 
 GitHub Actions 检查软件部分；相机、ARS548 和后续 LiDAR 的真实数据链路仍必须在 PR 中记录实机验证结果。
