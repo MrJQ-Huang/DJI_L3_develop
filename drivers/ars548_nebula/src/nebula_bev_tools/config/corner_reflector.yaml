@@ -1,0 +1,20 @@
+corner_reflector_detector:
+  ros__parameters:
+    detection_topic: /continental_detections
+    marker_topic: /radar/calibration/corner_reflector
+    # Indoor calibration scene: search the complete usable room volume.
+    range_min_m: 0.2
+    range_max_m: 20.0
+    azimuth_min_deg: -60.0
+    azimuth_max_deg: 60.0
+    # The reflector centre is mounted close to radar height.
+    elevation_min_deg: -3.0
+    elevation_max_deg: 3.0
+    min_rcs_dbsm: 0.0
+    min_ppv_percent: 50.0
+    require_valid_detection: true
+    apply_alignment_correction: true
+    marker_diameter_m: 0.7
+    marker_lifetime_sec: 0.3
+    tracking_gate_m: 1.0
+    reacquire_after_missed_frames: 5

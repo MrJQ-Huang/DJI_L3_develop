@@ -1,0 +1,23 @@
+nebula_bev_exporter:
+  ros__parameters:
+    input_topic: /radar/nebula/rsta_bev
+    output_dir: /home/zgx/Desktop/radar_bags/nebula_bev_export
+    scene_id: unspecified
+    split: unassigned
+    source_bag_path: ""
+    producer_config_files:
+      - /home/zgx/Desktop/nebula/src/nebula_bev_tools/config/nebula_detection_only_bev.yaml
+      - /home/zgx/Desktop/nebula/src/nebula_bev_tools/config/nebula_temporal_bev.yaml
+    channel_names:
+      - occupancy
+      - velocity_x
+      - velocity_y
+      - rcs
+      - confidence
+      - detection_count
+      - persistence
+    chunk_size: 100
+    sequence_length: 5
+    sequence_stride: 1
+    idle_timeout_sec: 3.0
+    overwrite: false

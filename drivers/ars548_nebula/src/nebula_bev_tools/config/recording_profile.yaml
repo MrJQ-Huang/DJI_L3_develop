@@ -1,0 +1,33 @@
+profile_version: 1
+driver: tier4_nebula_v1.1.1
+sensor: continental_ars548
+
+required_radar_topics:
+  - /nebula_packets
+  - /continental_detections
+  - /continental_objects
+  - /detection_points
+  - /object_points
+  - /scan_raw
+  - /objects_raw
+  - /radar_objects
+  - /radar_info
+  - /diagnostics
+
+required_vehicle_topics_when_mounted:
+  - /tf
+  - /tf_static
+  - /odometry
+  - /imu/data
+  - /vehicle/status/velocity_status
+  - /vehicle/status/steering_status
+
+required_camera_topics_when_enabled:
+  - /camera/image_raw
+  - /camera/camera_info
+
+scene_rules:
+  continuous_scene_id_required: true
+  one_split_per_scene: true
+  allowed_splits: [train, val, test]
+  adjacent_frame_random_split_forbidden: true

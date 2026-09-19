@@ -6,6 +6,14 @@ __pycache__/
 MvSdkLog/
 results/**/detected_corners/
 
+# ROS 2 workspace products are rebuilt locally.
+drivers/ars548_nebula/build/
+drivers/ars548_nebula/install/
+drivers/ars548_nebula/log/
+
+# Proprietary Hikrobot SDK payload. Keep only integration scripts in Git.
+drivers/hikrobot_mvs/MVS
+
 # Local sensor datasets and large source archives
 data/camera/archives/
 

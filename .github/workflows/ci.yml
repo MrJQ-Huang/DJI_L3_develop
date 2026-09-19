@@ -25,7 +25,20 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y python3-numpy python3-opencv
       - name: Compile Python modules
-        run: python -m compileall -q calibration_system
+        run: |
+          python -m compileall -q calibration_system
+          python -m compileall -q drivers/ars548_nebula/src/nebula_bev_tools/nebula_bev_tools
+      - name: Check ARS548 workspace scripts
+        run: |
+          bash -n drivers/ars548_nebula/scripts/*.sh
+          test -f drivers/ars548_nebula/NEBULA_LICENSE
+          test -f drivers/ars548_nebula/NEBULA_VERSION.lock
+          test -f drivers/ars548_nebula/src/nebula_continental/nebula_continental/config/ARS548.param.yaml
+          test -f drivers/ars548_nebula/src/nebula_bev_tools/config/corner_reflector.yaml
+      - name: Check camera SDK integration scripts
+        run: |
+          bash -n drivers/hikrobot_mvs/scripts/*.sh
+          test -f drivers/hikrobot_mvs/README.md
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
       - name: Check command entry points

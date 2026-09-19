@@ -1,32 +1,98 @@
 # 空地感知联合调试系统
 
-本仓库包含海康机器人 GigE 相机的取帧上位机、棋盘格内参与双相机外参算法、参数和棋盘 PDF。**队友接手请先读 [双相机交接手册](HANDOFF_TWO_CAMERAS.md)**：其中有相机序列号与物理位置绑定、上次工作 IP、网络与 SDK 配置、启动命令和故障排查。按用户要求，2026-09-18 的原始照片没有上传。
+用于海康 GigE 双相机、Continental ARS548 4D 毫米波雷达以及后续激光雷达的统一调试与外参标定。本文件是团队和 Codex 的唯一必读入口。
 
-本次实采的两台相机都自报 **MV-CS023-10GC**，分辨率 1920×1200：`cam1 = DB2189859`，`cam2 = DB2189878`。原计划型号 **MV-CS050-10GC** 与实采型号不同，仓库中的参数不能直接用于计划采购的型号。本次用户提供的镜头型号为 MVL-KF0814M-12MPE；逐台镜头和最终安装状态需现场确认。
+## 当前状态
 
-## 仓库内容
+| 模块 | 状态 | 已验证能力 |
+| --- | --- | --- |
+| 双相机 | 可用 | MVS 枚举、双路 `1920x1200` 取帧、内参、双目外参、位姿显示 |
+| ARS548 | 可用 | Nebula 解码、约 `10 Hz` 检测、角反跟踪、多点外参求解 |
+| 相机 + ARS548 | 可用 | 同一 GUI 中双相机取帧和毫米波 Marker 同时运行 |
+| 激光雷达 | 待实现 | 仅有模块、界面和数据目录预留 |
 
-- `calibration_system/`：相机、毫米波雷达、激光雷达、公共组件和主界面的模块化实现。相机详细操作见 [相机标定指南](CAMERA_CALIBRATION_GUIDE.md)。
-- `data/camera/results/capture_manifest_20260918.json`：两台相机内外参采集的 IP、曝光、增益、帧尺寸、数量与配对时间差摘要。
-- `data/camera/results/DB2189859/calibration_20260918_111338/`、`data/camera/results/DB2189878/calibration_20260918_103029/`：当前两台相机的 `intrinsics.json` 和 ROS `camera_info.yaml`。
-- `data/camera/results/stereo_20260918_current/extrinsics.json`：从 7 组配对照片和两份内参计算的相机外参。
-- `data/camera/checkerboard_50mm_10x7_600x450mm.pdf`：10×7 方格、9×6 内角点的打印棋盘。
-- `data/radar/calibration/`：ARS548 点位 CSV 与外参 JSON/YAML。
-- `data/lidar/`：激光雷达标定数据预留目录。
+当前实机映射：
 
-## 快速启动
+- cam1：`DB2189859 -> 192.168.1.213/24`
+- cam2：`DB2189878 -> 192.168.1.214/24`
+- 相机主机地址：`192.168.1.88/24`
+- ARS548：`10.13.1.113`，主机 VLAN：`10.13.1.166/24`
 
-在 Ubuntu 22.04 x86_64 上准备 MVS 5.0.1 SDK、`python3-opencv`、`python3-numpy` 和 `python3-pyqt5`。把 SDK 解压到 `$HOME/.local/opt/MVS-5.0.1`，或设置 `MVS_ROOT` 指向实际目录。**SDK 安装包与驱动未上传**；读取参数 JSON 不需要接相机，复算需要另行取得原图。
+## 新电脑部署
+
+支持 Ubuntu 22.04 + ROS 2 Humble。首次 clone 后在项目根目录执行：
 
 ```bash
-cd ~/Desktop/air_ground_perception_system
-./run.sh probe
-./run.sh gui --serial DB2189859 --output-dir "$HOME/camera_calib_capture" \
-  --intrinsics data/camera/results/DB2189859/calibration_20260918_111338/intrinsics.json
+# 安装官方海康 MVS 后，将它接入项目的固定驱动目录
+./drivers/hikrobot_mvs/scripts/link_system_install.sh /opt/MVS
+./drivers/hikrobot_mvs/scripts/check_sdk.sh
+
+# 安装依赖并构建仓库内的 Nebula ARS548 工作区
+./drivers/ars548_nebula/scripts/install_dependencies.sh
+./drivers/ars548_nebula/scripts/build.sh
 ```
 
-上次正常采集时主机网口 `enp88s0` 的相机网段地址为 `192.168.1.88/24`，cam1 为 `192.168.1.213/24`，cam2 为 `192.168.1.214/24`。cam2 的地址曾由 MVS Force IP 临时设置，断电后可能改变；实际使用前以 `probe` 为准。**编写交接文档时该网口为 `NO-CARRIER`，所以这些是历史工作配置，不是当前在线状态。**
+MVS 是闭源 SDK，二进制不进入 Git；可链接系统安装，或将获授权的完整 SDK 放到 `drivers/hikrobot_mvs/MVS/`。Nebula 所需源码已纳入本仓库，`build/install/log` 由每台电脑本地生成。
 
-当前两份内参重投影 RMS 分别为 0.1150 px 和 0.0644 px。7 组外参的双目 RMS 为 0.1454 px、基线 160.78 mm、偏航角 -42.24°。外参组数少于推荐的 10～20 组，且与预期 60° 的安装角相差约 18°；应在最终安装后增加姿态并独立核查。取得原图后的复算命令与坐标变换方向见 [交接手册](HANDOFF_TWO_CAMERAS.md#6-取得原图后离线复算无需接相机)。
+## 运行
 
-MVS SDK、SSH 私钥和相机密码不属于本仓库内容。
+先验证硬件：
+
+```bash
+./run.sh probe
+./drivers/ars548_nebula/scripts/check_network.sh
+```
+
+终端 1 启动 ARS548 和角反节点：
+
+```bash
+./drivers/ars548_nebula/scripts/start_calibration.sh
+```
+
+终端 2 启动联合上位机：
+
+```bash
+./run.sh gui
+```
+
+停止时在雷达终端按 `Ctrl+C`。不要同时用 MVS 官方 GUI 和本上位机独占同一台相机。
+
+## 目录
+
+```text
+calibration_system/   相机、毫米波、激光雷达、界面与公共逻辑
+drivers/              MVS 接入层和 Nebula ARS548 ROS 2 工作区
+data/camera/          相机标定板、参数和结果
+data/radar/           ARS548 点位与外参结果
+data/lidar/           激光雷达数据预留
+docs/                 按主题归档的详细文档
+tests/                纯软件自动测试
+```
+
+## 文档导航
+
+只在任务相关时读取对应文档：
+
+- 团队 Git/PR 流程：[`CONTRIBUTING.md`](CONTRIBUTING.md)，完整版见 [`docs/team-workflow.md`](docs/team-workflow.md)
+- 架构与模块边界：[`docs/architecture.md`](docs/architecture.md)
+- 相机快速命令：[`docs/camera/commands.md`](docs/camera/commands.md)
+- 相机采集与标定：[`docs/camera/guide.md`](docs/camera/guide.md)
+- 双相机历史数据与故障排查：[`docs/camera/handoff.md`](docs/camera/handoff.md)
+- 驱动统一部署：[`drivers/README.md`](drivers/README.md)
+- 多传感器标定方案历史：[`docs/calibration/linux-handoff.md`](docs/calibration/linux-handoff.md)
+
+## 团队与 Codex
+
+开始任务前只必须读取本 `README.md` 和 `CONTRIBUTING.md`；再根据任务查阅一篇专项文档。不要为了一个局部任务遍历所有历史记录。
+
+开发必须从最新 `main` 创建 `feature/`、`fix/`、`refactor/` 或 `docs/` 分支，推送后通过 Pull Request 和 CI 合并。禁止提交 SDK 二进制、私钥、rosbag、DB3 和大型原始图像。
+
+## 测试
+
+```bash
+python3 -m compileall -q calibration_system
+python3 -m unittest discover -s tests -v
+bash -n run.sh drivers/hikrobot_mvs/scripts/*.sh drivers/ars548_nebula/scripts/*.sh
+```
+
+GitHub Actions 检查软件部分；相机、ARS548 和后续 LiDAR 的真实数据链路仍必须在 PR 中记录实机验证结果。

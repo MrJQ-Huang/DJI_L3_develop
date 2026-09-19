@@ -1,0 +1,50 @@
+# INITIAL ENGINEERING CALIBRATION - FIXED GROUND PLATFORM ONLY
+#
+# This profile is an approximate geometry measurement, not a calibrated
+# vehicle extrinsic. Replace it after the radar is rigidly mounted on the
+# vehicle and measured against the real base_link.
+profile_version: 1
+status: initial_engineering_estimate
+valid_for: fixed_ground_platform_only
+coordinate_convention: REP-103
+frames:
+  parent: ground_base
+  mount_child: radar_front
+  nebula_sensor_child: continental
+
+ground_base_to_radar_front:
+  translation_m:
+    x: 0.0
+    y: 0.0
+    z: 0.545
+  rotation_rpy_rad:
+    roll: 0.0
+    pitch: 0.0
+    yaw: 0.0
+
+# Nebula messages remain in the native `continental` frame. For this initial
+# profile only, radar_front is assumed coincident with the ARS548 measurement
+# origin and axes. Replace this identity if sensor reference-point data gives
+# a non-zero offset.
+radar_front_to_continental:
+  translation_m:
+    x: 0.0
+    y: 0.0
+    z: 0.0
+  rotation_rpy_rad:
+    roll: 0.0
+    pitch: 0.0
+    yaw: 0.0
+
+measurement_basis:
+  power_supply_top_height_m: 0.500
+  radar_housing_height_m: 0.090
+  assumed_radar_origin: housing_geometric_center
+  computed_origin_height_m: 0.545
+
+limitations:
+  - radar_origin_is_approximate
+  - roll_pitch_yaw_are_unmeasured_zero_assumptions
+  - no_vehicle_base_link_exists_yet
+  - not_valid_after_mount_change
+  - not_valid_for_final_quantitative_evaluation

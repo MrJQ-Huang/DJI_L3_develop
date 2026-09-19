@@ -4,6 +4,20 @@ project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export PYTHONPATH="$project_root:/usr/lib/python3/dist-packages${PYTHONPATH:+:$PYTHONPATH}"
 cd "$project_root"
 
+detect_mvs_root() {
+  if [[ -n "${MVS_ROOT:-}" ]]; then
+    printf '%s\n' "$MVS_ROOT"
+  elif [[ -d "$project_root/drivers/hikrobot_mvs/MVS" ]]; then
+    printf '%s\n' "$project_root/drivers/hikrobot_mvs/MVS"
+  elif [[ -d /opt/MVS ]]; then
+    printf '%s\n' /opt/MVS
+  else
+    printf '%s\n' "$HOME/.local/opt/MVS-5.0.1"
+  fi
+}
+
+export MVS_ROOT="$(detect_mvs_root)"
+
 case "${1:-}" in
   probe|snapshot|capture)
     exec /usr/bin/python3 -m calibration_system.camera.hikrobot_capture "$@"
@@ -30,7 +44,7 @@ case "${1:-}" in
     ;;
   mvs)
     shift
-    mvs_root="${MVS_ROOT:-$HOME/.local/opt/MVS-5.0.1}"
+    mvs_root="$MVS_ROOT"
     export MVCAM_SDK_PATH="$mvs_root"
     export MVCAM_COMMON_RUNENV="$mvs_root/lib"
     export MVCAM_SOFTWARE_LIBENV="$mvs_root/lib"

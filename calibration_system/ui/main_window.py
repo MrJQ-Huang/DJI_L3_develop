@@ -2006,7 +2006,8 @@ def main():
     parser.add_argument("--square-mm", type=float, default=50.0)
     parser.add_argument("--mvs-root", type=Path, default=DEFAULT_MVS)
     parser.add_argument("--radar-workspace", type=Path,
-                        default=Path.home() / "Desktop" / "nebula")
+                        default=Path(__file__).resolve().parents[2] /
+                        "drivers" / "ars548_nebula")
     parser.add_argument(
         "--radar-points", type=Path,
         default=Path(__file__).resolve().parents[2] / "data" / "radar" /

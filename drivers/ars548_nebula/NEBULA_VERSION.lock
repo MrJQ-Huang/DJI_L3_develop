@@ -1,0 +1,7 @@
+repository=https://github.com/tier4/nebula.git
+tag=v1.1.1
+commit=f3e3fed26d66c3f4b7f3918c63dca2ccc9810e35
+ros_distro=humble
+build_target=nebula_continental
+agnocast=disabled
+local_patch=move continental_detections publish after radar_info stamp access

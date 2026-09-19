@@ -1,0 +1,39 @@
+nebula_temporal_bev:
+  ros__parameters:
+    input_topic: /radar/nebula/multi_channel_bev
+    object_topic: /continental_objects
+    persistence_topic: /radar/nebula/persistence_bev
+    rsta_topic: /radar/nebula/rsta_bev
+    rsta_visual_topic: /radar/nebula/rsta_bev_visual
+    publish_visualization: true
+    use_object_persistence: true
+
+    object_sync_tolerance_sec: 0.08
+    reset_gap_sec: 0.5
+    persistence_tau_sec: 0.8
+    rsta_tau_sec: 0.5
+    object_full_persistence_sec: 1.0
+    object_max_gap_sec: 0.15
+    min_object_existence_probability: 60.0
+    rasterize_object_footprint: true
+    min_object_length: 0.4
+    max_object_length: 20.0
+    min_object_width: 0.3
+    max_object_width: 8.0
+
+    max_compensation_speed_mps: 50.0
+    minimum_gate: 0.25
+    minimum_temporal_value: 0.05
+    confidence_weight: 0.6
+    rcs_weight: 0.4
+    rcs_minimum_dbsm: -20.0
+    rcs_maximum_dbsm: 40.0
+
+    enable_velocity_compensation: true
+    enable_time_decay: true
+    enable_confidence_gate: true
+    enable_rcs_gate: true
+
+    # Must match the single-frame BEV target_frame.
+    target_frame: ""
+    transform_timeout_sec: 0.05

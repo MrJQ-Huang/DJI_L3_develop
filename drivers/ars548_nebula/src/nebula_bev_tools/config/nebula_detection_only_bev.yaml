@@ -1,0 +1,33 @@
+nebula_detection_only_bev:
+  ros__parameters:
+    input_mode: detection_only
+    detection_topic: /continental_detections
+    object_topic: /continental_objects
+    grid_map_topic: /radar/nebula/multi_channel_bev
+    visualization_grid_map_topic: /radar/nebula/multi_channel_bev_visual
+    publish_visualization_grid_map: true
+
+    x_min: 0.0
+    x_max: 80.0
+    y_min: -30.0
+    y_max: 30.0
+    resolution: 0.5
+    sync_tolerance_sec: 0.08
+
+    require_valid_detection: true
+    min_detection_ppv: 0.0
+    min_object_existence_probability: 60.0
+    apply_alignment_correction: true
+
+    detection_count_saturation: 5.0
+    rcs_aggregation: max
+    rasterize_object_footprint: true
+    min_object_length: 0.4
+    max_object_length: 20.0
+    min_object_width: 0.3
+    max_object_width: 8.0
+    object_velocity_source: relative
+
+    # Keep empty until a measured continental -> base_link TF is available.
+    target_frame: ""
+    transform_timeout_sec: 0.05

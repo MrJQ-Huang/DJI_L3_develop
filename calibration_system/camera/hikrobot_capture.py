@@ -14,7 +14,18 @@ import cv2
 import numpy as np
 
 
-DEFAULT_MVS = Path(os.environ.get("MVS_ROOT", str(Path.home() / ".local/opt/MVS-5.0.1")))
+def default_mvs_root():
+    configured = os.environ.get("MVS_ROOT")
+    if configured:
+        return Path(configured)
+    project_sdk = Path(__file__).resolve().parents[2] / "drivers" / "hikrobot_mvs" / "MVS"
+    for candidate in (project_sdk, Path("/opt/MVS"), Path.home() / ".local/opt/MVS-5.0.1"):
+        if candidate.is_dir():
+            return candidate
+    return project_sdk
+
+
+DEFAULT_MVS = default_mvs_root()
 
 
 def load_sdk(root):
