@@ -368,11 +368,11 @@ class RadarPage(QWidget):
         controls = QHBoxLayout()
         self.connect_button = QPushButton("连接雷达显示")
         controls.addWidget(self.connect_button)
-        controls.addWidget(QLabel("预期距离(m)"))
+        controls.addWidget(QLabel("距离提示(m，0=自动)"))
         self.expected_range = QDoubleSpinBox()
-        self.expected_range.setRange(0.2, 20.0)
+        self.expected_range.setRange(0.0, 20.0)
         self.expected_range.setDecimals(1)
-        self.expected_range.setValue(5.0)
+        self.expected_range.setValue(0.0)
         controls.addWidget(self.expected_range)
         controls.addWidget(QLabel("±"))
         self.range_tolerance = QDoubleSpinBox()
@@ -527,6 +527,7 @@ class JointCalibrationWindow(QMainWindow):
         self.radar_probe_process = None
         self.radar_driver_process = None
         self.radar_process = None
+        self.radar_stopping = False
         self.radar_reacquire_process = None
         self.radar_buffer = ""
         self.radar_detection = None
@@ -545,7 +546,10 @@ class JointCalibrationWindow(QMainWindow):
         self.timer.timeout.connect(self.update_frame)
 
         self.setWindowTitle(WINDOW_TITLE)
+        self.setWindowFlag(Qt.WindowMaximizeButtonHint, True)
         self.resize(1400, 900)
+        QShortcut(QKeySequence(Qt.Key_F11), self, activated=self.toggle_fullscreen)
+        QShortcut(QKeySequence(Qt.Key_Escape), self, activated=self.leave_fullscreen)
         root = QWidget(self)
         root.setObjectName("cameraPage")
         layout = QVBoxLayout(root)
@@ -665,7 +669,9 @@ class JointCalibrationWindow(QMainWindow):
         primary_video.addWidget(self.primary_video_title)
         self.video_label = QLabel("等待相机画面")
         self.video_label.setAlignment(Qt.AlignCenter)
-        self.video_label.setMinimumSize(960, 540)
+        # Keep the preview responsive on 1366x768 laptops and scaled desktops.
+        # The pixmap is already fitted to the current label size when rendered.
+        self.video_label.setMinimumSize(320, 180)
         self.video_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         self.video_label.setStyleSheet("background: #17191c; color: #ddd")
         primary_video.addWidget(self.video_label, 1)
@@ -753,7 +759,8 @@ class JointCalibrationWindow(QMainWindow):
         self.radar_page.session_label.setText(f"点位文件：{args.radar_points.expanduser()}")
         self.radar_page.session_label.setToolTip(str(args.radar_points.expanduser()))
         self.pages.addWidget(self.radar_page)
-        self.pages.addWidget(LidarPage(self))
+        self.lidar_page = LidarPage(self)
+        self.pages.addWidget(self.lidar_page)
         content_layout.addWidget(self.pages, 1)
         shell_layout.addWidget(content, 1)
         self.setCentralWidget(shell)
@@ -794,13 +801,23 @@ class JointCalibrationWindow(QMainWindow):
         self.system_status.setText(message if len(message) <= 24 else "运行中")
         self.log.appendPlainText(message)
 
+    def toggle_fullscreen(self):
+        if self.isFullScreen():
+            self.showMaximized()
+        else:
+            self.showFullScreen()
+
+    def leave_fullscreen(self):
+        if self.isFullScreen():
+            self.showMaximized()
+
     def show_page(self, index):
         self.pages.setCurrentIndex(index)
         titles = ("相机标定与采集", "ARS548 毫米波雷达", "激光雷达")
         subtitles = (
             "海康相机连接、图像采集、内参与双目外参标定",
             "角反检测、参考点管理与雷达到联合坐标系外参求解",
-            "设备接入与点云标定模块预留",
+            "禾赛 AT128 点云采集、预览与设备端进程控制",
         )
         self.page_title.setText(titles[index])
         self.page_subtitle.setText(subtitles[index])
@@ -857,7 +874,12 @@ class JointCalibrationWindow(QMainWindow):
         self.radar_probe_process.setProperty("automatic", auto)
         self.radar_probe_process.setProcessChannelMode(QProcess.MergedChannels)
         self.radar_probe_process.finished.connect(self.radar_probe_finished)
-        self.radar_probe_process.start("ping", ["-c", "3", "-W", "1", "10.13.1.113"])
+        probe_command = (
+            "for attempt in 1 2 3; do "
+            "ping -c 1 -W 1 10.13.1.113 >/dev/null 2>&1 && exit 0; "
+            "done; exit 1"
+        )
+        self.radar_probe_process.start("/bin/bash", ["-lc", probe_command])
         self.radar_page.connect_button.setEnabled(False)
         self.radar_page.connect_button.setText("检测雷达…")
         self.radar_page.values.setText("正在检测 ARS548 10.13.1.113…")
@@ -879,6 +901,7 @@ class JointCalibrationWindow(QMainWindow):
         workspace = self.args.radar_workspace.expanduser().resolve()
         launcher = workspace / "scripts" / "start_calibration.sh"
         self.radar_driver_process = QProcess(self)
+        self.radar_stopping = False
         self.radar_driver_process.setProcessChannelMode(QProcess.MergedChannels)
         self.radar_driver_process.readyReadStandardOutput.connect(self.drain_radar_driver_output)
         self.radar_driver_process.finished.connect(self.radar_driver_finished)
@@ -911,14 +934,20 @@ class JointCalibrationWindow(QMainWindow):
 
     def drain_radar_driver_output(self):
         if self.radar_driver_process is not None:
-            self.radar_driver_process.readAllStandardOutput()
+            output = bytes(
+                self.radar_driver_process.readAllStandardOutput()
+            ).decode("utf-8", errors="replace").strip()
+            if output:
+                self.log.appendPlainText(output)
 
-    def radar_driver_finished(self, exit_code, _status):
+    def radar_driver_finished(self, exit_code, status):
+        self.drain_radar_driver_output()
         self.radar_driver_process = None
         if self.radar_process is not None and self.radar_process.state() != QProcess.NotRunning:
             self.radar_process.terminate()
-        if exit_code != 0:
-            self.set_status(f"毫米波驱动异常退出，退出码 {exit_code}")
+        if exit_code != 0 and not self.radar_stopping:
+            reason = "进程崩溃" if status == QProcess.CrashExit else f"退出码 {exit_code}"
+            self.set_status(f"毫米波驱动异常退出：{reason}；详情见日志")
         self.radar_page.connect_button.setText("启动雷达驱动")
 
     def radar_driver_error(self, _error):
@@ -937,15 +966,13 @@ class JointCalibrationWindow(QMainWindow):
         self.radar_page.values.setText("正在重新捕获角反并积累稳定帧…")
         expected = self.radar_page.expected_range.value()
         tolerance = self.radar_page.range_tolerance.value()
-        range_min = max(0.2, expected - tolerance)
-        range_max = min(20.0, expected + tolerance)
         command = (
             "source /opt/ros/humble/setup.bash && "
             f"source {shlex.quote(str(setup))} && "
             "ros2 param set /corner_reflector_detector range_min_m 0.2 && "
             "ros2 param set /corner_reflector_detector range_max_m 20.0 && "
-            f"ros2 param set /corner_reflector_detector range_max_m {range_max:.3f} && "
-            f"ros2 param set /corner_reflector_detector range_min_m {range_min:.3f} && "
+            f"ros2 param set /corner_reflector_detector expected_range_m {expected:.3f} && "
+            f"ros2 param set /corner_reflector_detector expected_range_tolerance_m {tolerance:.3f} && "
             "ros2 param set /corner_reflector_detector min_ppv_percent 50.0 && "
             "ros2 service call /radar/calibration/reacquire std_srvs/srv/Trigger '{}'"
         )
@@ -954,8 +981,10 @@ class JointCalibrationWindow(QMainWindow):
         process.setProcessChannelMode(QProcess.MergedChannels)
         process.finished.connect(self.radar_reacquire_finished)
         process.start("/bin/bash", ["-lc", command])
+        hint = ("自动选择" if expected <= 0.0
+                else f"优先 {expected:.1f}±{tolerance:.1f} m")
         self.set_status(
-            f"已清空旧样本，正在 {range_min:.1f}-{range_max:.1f} m 内重新捕获角反")
+            f"已清空旧样本，正在{hint}重新捕获角反")
 
     def radar_reacquire_finished(self, exit_code, _status):
         if self.radar_reacquire_process is not None:
@@ -970,6 +999,7 @@ class JointCalibrationWindow(QMainWindow):
             self.set_status("重新捕获失败；请确认角反节点和服务正在运行")
 
     def stop_radar(self):
+        self.radar_stopping = True
         for process in (self.radar_probe_process, self.radar_process):
             if process is not None and process.state() != QProcess.NotRunning:
                 process.terminate()
@@ -991,6 +1021,7 @@ class JointCalibrationWindow(QMainWindow):
         self.radar_probe_process = None
         self.radar_process = None
         self.radar_driver_process = None
+        self.radar_stopping = False
         self.radar_buffer = ""
         self.radar_detection = None
         self.radar_page.view.set_detection(None)
@@ -1443,7 +1474,6 @@ class JointCalibrationWindow(QMainWindow):
                     self.set_status(f"找到 {len(candidates)} 份内参；点击“查找已有内参”选择")
             check(self.camera.MV_CC_StartGrabbing(), "start grabbing")
             self.timer.start()
-            self.setWindowTitle(f"{WINDOW_TITLE} - {self.selected['model']} / {serial}")
             self.set_status(f"已连接 {self.selected['model']} / {serial}")
             if self.pair_toggle.isChecked():
                 self.enable_dual_preview()
@@ -1501,7 +1531,7 @@ class JointCalibrationWindow(QMainWindow):
         if enabled:
             self.video_label.setMinimumSize(0, 240)
         else:
-            self.video_label.setMinimumSize(960, 540)
+            self.video_label.setMinimumSize(320, 180)
         self.primary_video_title.setText(
             f"{camera_position(self.selected['serial'])}：{self.selected['serial']}" if self.selected else "")
         self.secondary_video_title.setText(
@@ -2076,6 +2106,7 @@ class JointCalibrationWindow(QMainWindow):
             self.radar_reacquire_process.waitForFinished(1000)
         self.stop_radar()
         self.disconnect_camera()
+        self.lidar_page.shutdown()
         self.pose_executor.shutdown(wait=False, cancel_futures=True)
         if self.sdk is not None:
             self.sdk.MvCamera.MV_CC_Finalize()
@@ -2102,7 +2133,7 @@ def main():
     app = QApplication(sys.argv[:1])
     apply_theme(app)
     window = JointCalibrationWindow(args)
-    window.show()
+    window.showMaximized()
     return app.exec_()
 
 

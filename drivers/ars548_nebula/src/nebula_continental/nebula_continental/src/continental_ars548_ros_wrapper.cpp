@@ -74,6 +74,18 @@ ContinentalARS548RosWrapper::ContinentalARS548RosWrapper(const rclcpp::NodeOptio
     std::bind(&ContinentalARS548RosWrapper::on_parameter_change, this, std::placeholders::_1));
 }
 
+ContinentalARS548RosWrapper::~ContinentalARS548RosWrapper() noexcept
+{
+  // Stop the receiver before destroying the decoder it calls. The default
+  // member destruction order destroys decoder_wrapper_ first, which leaves a
+  // live UDP callback able to dereference a freed decoder during shutdown.
+  if (hw_interface_wrapper_) {
+    hw_interface_wrapper_->hw_interface()->sensor_interface_stop();
+  }
+  decoder_wrapper_.reset();
+  hw_interface_wrapper_.reset();
+}
+
 nebula::Status ContinentalARS548RosWrapper::declare_and_get_sensor_config_params()
 {
   nebula::drivers::continental_ars548::ContinentalARS548SensorConfiguration config;

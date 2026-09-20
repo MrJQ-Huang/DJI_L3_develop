@@ -43,7 +43,7 @@ class ContinentalARS548RosWrapper final : public rclcpp::Node
 {
 public:
   explicit ContinentalARS548RosWrapper(const rclcpp::NodeOptions & options);
-  ~ContinentalARS548RosWrapper() noexcept override = default;
+  ~ContinentalARS548RosWrapper() noexcept override;
 
   /// @brief Get current status of this driver
   /// @return Current status

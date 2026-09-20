@@ -4,6 +4,10 @@ __pycache__/
 *.log
 *.tmp
 MvSdkLog/
+$(ALLUSERSPROFILE)/
+drivers/hesai_at128/SDK
+drivers/hesai_at128/build/
+drivers/hesai_at128/log/
 results/**/detected_corners/
 
 # ROS 2 workspace products are rebuilt locally.

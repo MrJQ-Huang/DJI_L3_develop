@@ -5,7 +5,6 @@ import argparse
 import json
 import math
 import re
-import signal
 import sys
 
 import rclpy
@@ -54,6 +53,10 @@ class MarkerStream(Node):
         try:
             print(json.dumps(value, separators=(",", ":")), flush=True)
         except BrokenPipeError:
+            # The GUI intentionally closes this pipe when its radar page stops.
+            # Detach stdout before shutdown so interpreter finalization cannot
+            # report another BrokenPipeError.
+            sys.stdout = open("/dev/null", "w", encoding="utf-8")
             if rclpy.ok():
                 rclpy.shutdown()
 
@@ -64,11 +67,15 @@ def main():
     args = parser.parse_args()
     rclpy.init()
     node = MarkerStream(args.topic)
-    signal.signal(signal.SIGTERM, lambda _signum, _frame: rclpy.shutdown())
     try:
         rclpy.spin(node)
     except (KeyboardInterrupt, rclpy.executors.ExternalShutdownException):
         pass
+    except RuntimeError:
+        # rclpy's own signal handler may invalidate the context while spin is
+        # waiting.  Treat that normal shutdown race as clean termination.
+        if rclpy.ok():
+            raise
     finally:
         node.destroy_node()
         if rclpy.ok():

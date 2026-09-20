@@ -13,7 +13,7 @@
 
 - camera 不得导入 radar 或 lidar。
 - radar 不得依赖相机 SDK，ROS 数据桥接与外参数学放在本模块。
-- lidar 后续独立实现驱动检查、点云显示和标定页面。
+- lidar 在独立模块内检查禾赛 SDK、管理 AT128 采集进程、显示限量点云预览并预留标定能力。
 - ui 只组织页面、用户操作与任务状态，不新增传感器算法。
 - 跨传感器的数据结构、配置和任务管理放入 core。
 
@@ -30,12 +30,13 @@
 
 - `data/camera/`：相机图片、棋盘、内外参结果及原始压缩包。
 - `data/radar/`：ARS548 点位 CSV 和外参 JSON/YAML。
-- `data/lidar/`：激光雷达标定数据预留目录。
+- `data/lidar/`：激光雷达标定数据、点云样本和外参结果。
 
 ## 新增激光雷达
 
-优先在 calibration_system/lidar/ 内增加驱动适配、点云模型和页面组件，
-再由 ui/main_window.py 注入页面。不要把 lidar 的 ROS topic、参数或标定算法
+激光雷达的 Qt 控制器、点云模型和页面组件放在 `calibration_system/lidar/`；
+禾赛 SDK、ROS 2 桥接进程和启动脚本放在 `drivers/hesai_at128/`，再由
+`ui/main_window.py` 注入页面。不要把 lidar 的 ROS topic、参数或标定算法
 写进相机模块。
 
 ## 界面设计

@@ -6,7 +6,7 @@ All hardware integrations are organized under this directory.
 | --- | --- | --- |
 | Hikrobot GigE cameras | `hikrobot_mvs/` | integration scripts tracked; proprietary MVS SDK placed/linked locally |
 | Continental ARS548 | `ars548_nebula/` | required Nebula source and project tools tracked in this repository |
-| LiDAR | reserved for a later driver module | not implemented yet |
+| Hesai AT128 LiDAR | `hesai_at128/` | local SDK link plus isolated C++/ROS 2 bridge |
 
 ## New workstation checklist
 
@@ -30,9 +30,33 @@ From the repository root:
 ./run.sh gui
 ```
 
+## Hesai AT128
+
+The AT128 integration uses the vendor SDK as the decoder and wraps it in a
+separate process. The Qt GUI starts and stops that process from the LiDAR page;
+the camera and ARS548 processes do not share its socket, SDK objects or Qt
+worker state.
+
+The SDK is intentionally kept outside Git. Link the local installation and
+build the bridge:
+
+```bash
+ln -sfn "$HOME/Downloads/HesaiLidar_SDK_2.0" drivers/hesai_at128/SDK
+./drivers/hesai_at128/scripts/build.sh
+```
+
+The current AT128P setup uses device `192.168.1.202`, host `192.168.1.88`,
+PTC port `9347`, UDP destination port `2369`, and UDP source port `10000`.
+The correction file is selected in the GUI and defaults to the AT128P file
+shipped with the local SDK. The bridge publishes complete point clouds on
+`/hesai/points`, including ring, confidence, and per-point timestamp fields;
+the GUI receives only a bounded preview stream.
+
 Local/generated content is intentionally excluded from Git:
 
 - `hikrobot_mvs/MVS`: proprietary SDK payload or local symbolic link;
+- `hesai_at128/SDK`: local Hesai SDK payload or symbolic link;
+- `hesai_at128/{build,log}`: local bridge build products and runtime logs;
 - `ars548_nebula/{build,install,log}`: ROS 2 build products;
 - raw images, radar bags and other large sensor captures.
 

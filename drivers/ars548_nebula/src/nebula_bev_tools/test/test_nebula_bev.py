@@ -8,6 +8,7 @@ from continental_msgs.msg import (
 import numpy as np
 
 from nebula_bev_tools.adapters import nebula_detection_list
+from nebula_bev_tools.corner_reflector_node import CornerReflectorNode
 from nebula_bev_tools.multi_channel_bev_core import (
     BevRasterizer,
     BevRasterizerConfig,
@@ -54,6 +55,55 @@ def detection_message(ppv=80):
         alignment_azimuth_correction=0.0,
         alignment_elevation_correction=0.0,
     )
+
+
+def reflector_candidate(range_m, rcs=10.0, confidence=0.75):
+    return namespace(
+        range_m=range_m,
+        rcs_dbsm=rcs,
+        confidence=confidence,
+        position_xyz=(range_m, 0.0, 0.0),
+    )
+
+
+def corner_reflector_selector(expected_range=0.0, tolerance=1.5):
+    node = object.__new__(CornerReflectorNode)
+    node._expected_range = expected_range
+    node._expected_tolerance = tolerance
+    node._acquisition_rcs_margin = 3.0
+    node._acquisition_ppv_margin = 0.15
+    node._log_range_hint_miss = lambda: None
+    return node
+
+
+def test_corner_reflector_auto_mode_prefers_nearest_competitive_candidate():
+    node = corner_reflector_selector()
+    target = node._select_acquisition_target([
+        reflector_candidate(5.34, rcs=11.0),
+        reflector_candidate(3.11, rcs=10.0),
+    ])
+
+    assert target.range_m == 3.11
+
+
+def test_corner_reflector_range_hint_prioritizes_moved_target():
+    node = corner_reflector_selector(expected_range=10.0, tolerance=1.0)
+    target = node._select_acquisition_target([
+        reflector_candidate(5.34, rcs=20.0),
+        reflector_candidate(9.82, rcs=8.0),
+    ])
+
+    assert target.range_m == 9.82
+
+
+def test_corner_reflector_range_hint_falls_back_when_empty():
+    node = corner_reflector_selector(expected_range=10.0, tolerance=0.5)
+    target = node._select_acquisition_target([
+        reflector_candidate(3.11, rcs=10.0),
+        reflector_candidate(5.34, rcs=11.0),
+    ])
+
+    assert target.range_m == 5.34
 
 
 def rasterizer():
