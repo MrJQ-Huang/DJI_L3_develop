@@ -8,6 +8,17 @@ All hardware integrations are organized under this directory.
 | Continental ARS548 | `ars548_nebula/` | required Nebula source and project tools tracked in this repository |
 | Hesai AT128 LiDAR | `hesai_at128/` | local SDK link plus isolated C++/ROS 2 bridge |
 
+Official upstreams:
+
+- Hikrobot MVS Linux download: <https://www.hikrobotics.com/cn/machinevision/service/download?module=0>
+- Hesai SDK 2.0: <https://github.com/HesaiTechnology/HesaiLidar_SDK_2.0>
+- TIER IV Nebula: <https://github.com/tier4/nebula>
+
+The project carries its ARS548 Nebula source changes in `ars548_nebula/src`.
+Use the official Nebula repository for provenance and upstream updates, but do
+not replace this directory with a fresh checkout because that would discard
+the tested project-specific fixes.
+
 ## New workstation checklist
 
 From the repository root:
@@ -41,6 +52,9 @@ The SDK is intentionally kept outside Git. Link the local installation and
 build the bridge:
 
 ```bash
+git clone --branch v2.0.12 --recurse-submodules \
+  https://github.com/HesaiTechnology/HesaiLidar_SDK_2.0.git \
+  "$HOME/Downloads/HesaiLidar_SDK_2.0"
 ln -sfn "$HOME/Downloads/HesaiLidar_SDK_2.0" drivers/hesai_at128/SDK
 ./drivers/hesai_at128/scripts/build.sh
 ```

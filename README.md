@@ -23,6 +23,16 @@
 
 支持 Ubuntu 22.04 + ROS 2 Humble。首次 clone 后在项目根目录执行：
 
+### 官方驱动与 SDK 来源
+
+| 组件 | 官方来源 | 本项目的使用方式 |
+| --- | --- | --- |
+| 海康 MVS | [HIKROBOT 机器视觉软件下载](https://www.hikrobotics.com/cn/machinevision/service/download?module=0) | 下载并安装 Linux 版 MVS，再把 `/opt/MVS` 链接到项目；MVS 本体不进 Git |
+| 禾赛 SDK 2.0 | [HesaiTechnology/HesaiLidar_SDK_2.0](https://github.com/HesaiTechnology/HesaiLidar_SDK_2.0) | 从官方仓库克隆固定版本 `v2.0.12`，再链接到 `drivers/hesai_at128/SDK` |
+| TIER IV Nebula | [tier4/nebula](https://github.com/tier4/nebula) | 官方上游用于溯源；本仓库已包含适配 ARS548 的源码和项目修改，不要用全新 clone 直接覆盖 |
+
+三者都应从上述官方入口取得，不从聊天附件或未知网盘安装。部署命令：
+
 ```bash
 # 安装官方海康 MVS 后，将它接入项目的固定驱动目录
 ./drivers/hikrobot_mvs/scripts/link_system_install.sh /opt/MVS
@@ -32,12 +42,22 @@
 ./drivers/ars548_nebula/scripts/install_dependencies.sh
 ./drivers/ars548_nebula/scripts/build.sh
 
-# 接入本机已授权的禾赛 SDK，并构建 AT128 独立采集进程
+# 下载官方禾赛 SDK v2.0.12，接入项目并构建 AT128 独立采集进程
+git clone --branch v2.0.12 --recurse-submodules \
+  https://github.com/HesaiTechnology/HesaiLidar_SDK_2.0.git \
+  "$HOME/Downloads/HesaiLidar_SDK_2.0"
 ln -sfn "$HOME/Downloads/HesaiLidar_SDK_2.0" drivers/hesai_at128/SDK
 ./drivers/hesai_at128/scripts/build.sh
 ```
 
-MVS 是闭源 SDK，二进制不进入 Git；可链接系统安装，或将获授权的完整 SDK 放到 `drivers/hikrobot_mvs/MVS/`。禾赛 SDK 同样只通过本机链接接入，SDK 和构建产物不进入 Git。Nebula 所需源码已纳入本仓库，`build/install/log` 由每台电脑本地生成。
+MVS 是闭源 SDK，二进制不进入 Git；可链接系统安装，或将获授权的完整 SDK 放到 `drivers/hikrobot_mvs/MVS/`。禾赛 SDK 通过本机链接接入，避免在本项目中重复维护官方源码；SDK 和构建产物不进入 Git。Nebula 所需源码和本项目的 ARS548 修改已纳入本仓库，`build/install/log` 由每台电脑本地生成。AT128 的角度校正文件可能与具体设备绑定；若官方 SDK 中没有当前设备对应文件，应从雷达读取或由设备持有人单独交接。
+
+### 标定数据交接
+
+- 相机原始内参图片和双目配对图片体积较大，被 `.gitignore` 排除，必须通过移动硬盘、NAS 或团队文件存储单独交给队友。
+- 仓库中的 `intrinsics.json`、`camera_info.yaml` 和 `extrinsics.json` 可以直接用于当前相机、镜头、分辨率和安装状态；不必为了运行 GUI 重做标定。
+- JSON 不能替代原始图片：需要复算、质量审查或相机重新对焦/拆装时，仍必须拿到原图或重新采集。
+- 原图交接后放回 `data/camera/` 中对应的 `cam1_parm_inside_*`、`cam2_parm_inside_*` 和 `outside/` 目录，不要强制提交到普通 Git。
 
 ## 运行
 
