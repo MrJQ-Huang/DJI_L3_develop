@@ -10,22 +10,36 @@ from PyQt5.QtWidgets import (QDialog, QDoubleSpinBox, QFileDialog, QGridLayout,
                              QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit,
                              QPushButton, QVBoxLayout)
 
+from calibration_system.ui.components import (
+    Panel, SectionHeader, SharedLogProxy, configure_readout)
+from calibration_system.ui.shared_logging import LogSource
+
 
 class StereoCalibrationDialog(QDialog):
-    def __init__(self, camera_window):
+    def __init__(self, camera_window, log_bus=None):
         super().__init__(camera_window)
         self.camera_window = camera_window
+        self.log_bus = log_bus
         self.process = None
         self.output = None
         self.setWindowTitle("双相机棋盘格外参标定")
         self.resize(900, 500)
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 18)
+        layout.setSpacing(12)
+        layout.addWidget(SectionHeader("双相机外参", "使用同组号的左右相机图片配对求解"))
         hint = QLabel("每台相机选择一个照片文件夹，按组号配对：同一组内先固定棋盘，再由两台相机各拍一张；"
                       "拍完这一组才能移动棋盘并切换组号。组与组之间可以改变棋盘位姿。"
                       "手持或运动中的棋盘需要双相机同步触发，手动填写相同组号不能保证配对有效。建议 10～20 组。")
         hint.setWordWrap(True)
+        hint.setObjectName("mutedText")
         layout.addWidget(hint)
 
+        paths_panel = Panel(self)
+        paths_layout = QVBoxLayout(paths_panel)
+        paths_layout.setContentsMargins(14, 12, 14, 12)
+        paths_layout.setSpacing(8)
+        paths_layout.addWidget(SectionHeader("输入数据"))
         grid = QGridLayout()
         self.folders = []
         self.intrinsics = []
@@ -52,8 +66,14 @@ class StereoCalibrationDialog(QDialog):
             choose_intrinsics.clicked.connect(lambda _checked=False, i=index: self.choose_intrinsics(i))
             grid.addWidget(choose_intrinsics, row + 1, 2)
         grid.setColumnStretch(1, 1)
-        layout.addLayout(grid)
+        paths_layout.addLayout(grid)
+        layout.addWidget(paths_panel)
 
+        options_panel = Panel(self)
+        options_layout = QVBoxLayout(options_panel)
+        options_layout.setContentsMargins(14, 12, 14, 12)
+        options_layout.setSpacing(8)
+        options_layout.addWidget(SectionHeader("求解参数"))
         options = QHBoxLayout()
         options.addWidget(QLabel("实测方格边长 (mm)"))
         self.square_spin = QDoubleSpinBox()
@@ -68,17 +88,23 @@ class StereoCalibrationDialog(QDialog):
         self.angle_spin.setValue(60)
         options.addWidget(self.angle_spin)
         self.run_button = QPushButton("计算双相机外参")
+        self.run_button.setObjectName("primaryButton")
         self.run_button.clicked.connect(self.start)
         options.addWidget(self.run_button)
-        layout.addLayout(options)
+        options_layout.addLayout(options)
+        layout.addWidget(options_panel)
 
         self.result_label = QLabel("外参结果：尚未计算")
-        self.result_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        configure_readout(self.result_label)
         self.result_label.setWordWrap(True)
         layout.addWidget(self.result_label)
-        self.log = QPlainTextEdit()
-        self.log.setReadOnly(True)
-        layout.addWidget(self.log, 1)
+        if log_bus is None:
+            self.log = QPlainTextEdit()
+            self.log.setReadOnly(True)
+            self.log.setObjectName("logView")
+            layout.addWidget(self.log, 1)
+        else:
+            self.log = SharedLogProxy(log_bus, LogSource.CAMERA)
 
     def choose_folder(self, index):
         current = self.folders[index].text()
@@ -145,7 +171,8 @@ class StereoCalibrationDialog(QDialog):
         self.process.readyReadStandardOutput.connect(self.read_output)
         self.process.finished.connect(self.calibration_finished)
         self.process.errorOccurred.connect(self.error)
-        self.log.clear()
+        if self.log_bus is None:
+            self.log.clear()
         self.log.appendPlainText(f"正在计算，结果目录：{self.output}")
         self.process.start(sys.executable, arguments)
         self.run_button.setEnabled(False)
