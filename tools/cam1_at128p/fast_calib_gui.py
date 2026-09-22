@@ -95,7 +95,7 @@ class FastCalibWindow(QMainWindow):
             edit.setText(selected)
 
     def command(self, operation):
-        if operation == "roi":
+        if operation in ("roi", "roi_auto"):
             return [
                 str(HERE / "board_roi_extractor.py"), "all",
                 "--session", self.session.text(), "--intrinsics", self.intrinsics.text(),
@@ -110,14 +110,51 @@ class FastCalibWindow(QMainWindow):
             command.append("--dry-run")
         return command
 
+    def missing_roi_indices(self):
+        try:
+            session = Path(self.session.text()).expanduser().resolve()
+            roi_source = Path(self.roi_source.text()).expanduser().resolve()
+        except OSError:
+            return []
+        missing = []
+        for index, scene in enumerate(sorted(item for item in session.glob("scene_*") if item.is_dir()), 1):
+            if not (scene / "fast_calib_roi.json").is_file() and not (roi_source / f"{index:02d}" / "board.npz").is_file():
+                missing.append(index)
+        return missing
+
+    def scene_count(self):
+        try:
+            return len([item for item in Path(self.session.text()).expanduser().iterdir()
+                        if item.is_dir() and item.name.startswith("scene_")])
+        except OSError:
+            return 0
+
     def start(self, operation):
         if self.process is not None:
             return
+        if operation == "solve":
+            missing = self.missing_roi_indices()
+            if missing:
+                QMessageBox.information(
+                    self, "先生成板面 ROI",
+                    "以下组缺少板面 ROI：" + ", ".join(map(str, missing)) + "。\n\n"
+                    "现在将自动执行 ROI 提取；完成后请检查每组 planes.png 和 holes.png，"
+                    "确认标定板与四个圆孔均正确，再点击‘开始 FAST-Calib 求解’。")
+                self.start("roi_auto")
+                return
+            if self.scene_count() <= 12 and self.holdout.value() > 0:
+                self.holdout.setValue(0)
+                QMessageBox.information(
+                    self, "已调整验证组数",
+                    "当前只有前 12 组求解候选数据。已将末尾留出验证组数设为 0；\n"
+                    "采完第 13～18 组后，再设为 6 进行独立验证。")
+                return
         self.result_path = None
         self.open_button.setEnabled(False)
         self.log.clear()
         messages = {
             "roi": "正在自动提取板面 ROI；完成后必须人工检查各组 planes.png 和 holes.png…",
+            "roi_auto": "检测到缺失 ROI，正在自动提取；完成后请检查各组 planes.png 和 holes.png…",
             "check": "正在检查…",
             "solve": "正在运行 FAST-Calib；请勿移动或删除采集目录…",
         }
@@ -127,6 +164,14 @@ class FastCalibWindow(QMainWindow):
         process.setArguments(self.command(operation))
         environment = QProcessEnvironment.systemEnvironment()
         environment.insert("OPENBLAS_NUM_THREADS", "1")
+        # MVS adds its bundled, older libusb to LD_LIBRARY_PATH while the
+        # camera preview is running.  PCL then loads that library first and
+        # cannot resolve libusb_set_option.  Keep ROS paths but omit MVS here.
+        ld_path = environment.value("LD_LIBRARY_PATH")
+        environment.insert(
+            "LD_LIBRARY_PATH",
+            ":".join(part for part in ld_path.split(":") if "/MVS-" not in part),
+        )
         process.setProcessEnvironment(environment)
         process.setProcessChannelMode(QProcess.MergedChannels)
         process.readyReadStandardOutput.connect(self.read_output)
@@ -150,7 +195,11 @@ class FastCalibWindow(QMainWindow):
 
     def finished(self, code, _status):
         self.read_output()
-        self.log.append("\n完成。" if code == 0 else f"\n失败，退出码 {code}。请查看上方最后一条 ERROR 和各组 run.log。")
+        operation = self.operation
+        if code == 0 and operation == "roi_auto":
+            self.log.append("\nROI 已生成。请检查各组 planes.png 和 holes.png，再点击‘开始 FAST-Calib 求解’。")
+        else:
+            self.log.append("\n完成。" if code == 0 else f"\n失败，退出码 {code}。请查看上方最后一条 ERROR 和各组 run.log。")
         self.process = None
         self.operation = None
         self.roi_button.setEnabled(True)

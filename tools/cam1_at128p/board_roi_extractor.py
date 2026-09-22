@@ -60,8 +60,17 @@ def read_frame(scene,index):
 
 def camera(scene):
     im=cv2.imread(str(scene/'image.png'))
-    params=cv2.aruco.DetectorParameters();params.cornerRefinementMethod=cv2.aruco.CORNER_REFINE_SUBPIX
-    corners,ids,_=cv2.aruco.ArucoDetector(cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_6X6_250),params).detectMarkers(im)
+    params = (cv2.aruco.DetectorParameters()
+              if hasattr(cv2.aruco, "DetectorParameters")
+              else cv2.aruco.DetectorParameters_create())
+    params.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+    dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_6X6_250)
+    # OpenCV 4.7 introduced ArucoDetector.  Ubuntu 22.04 ships OpenCV 4.5,
+    # whose compatible API is the module-level detectMarkers function.
+    if hasattr(cv2.aruco, "ArucoDetector"):
+        corners, ids, _ = cv2.aruco.ArucoDetector(dictionary, params).detectMarkers(im)
+    else:
+        corners, ids, _ = cv2.aruco.detectMarkers(im, dictionary, parameters=params)
     if ids is None or sorted(ids.flatten().tolist())!=[1,2,3,4]:
         raise ValueError('Missing marker')
     obj=np.concatenate([OFF+[*MARKERS[int(i)],0] for i in ids.flatten()])
