@@ -343,7 +343,7 @@ def parser():
     item.add_argument("--adapter", type=Path, default=DEFAULT_ADAPTER)
     item.add_argument("--output", type=Path, help="必须尚不存在；默认在会话下新建时间戳结果目录")
     item.add_argument("--topic", default="/at128p/lidar_points")
-    item.add_argument("--holdout", type=int, default=2)
+    item.add_argument("--holdout", type=int, default=6)
     item.add_argument("--roi-margin", type=float, default=0.12)
     item.add_argument("--marker-size", type=float, default=0.2)
     item.add_argument("--marker-center-width", type=float, default=1.1)

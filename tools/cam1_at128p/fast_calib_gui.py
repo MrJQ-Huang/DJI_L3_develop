@@ -32,7 +32,7 @@ class FastCalibWindow(QMainWindow):
         self.adapter = QLineEdit(str(DEFAULT_ADAPTER))
         self.holdout = QSpinBox()
         self.holdout.setRange(0, 50)
-        self.holdout.setValue(2)
+        self.holdout.setValue(6)
 
         form = QFormLayout()
         form.addRow("采集会话（含 scene_*）", self.path_row(self.session, "dir"))
