@@ -3,7 +3,13 @@ set -euo pipefail
 
 project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 applications="$HOME/.local/share/applications"
-desktop_dir="${XDG_DESKTOP_DIR:-$HOME/Desktop}"
+if [[ -n "${XDG_DESKTOP_DIR:-}" ]]; then
+  desktop_dir="$XDG_DESKTOP_DIR"
+elif command -v xdg-user-dir >/dev/null 2>&1; then
+  desktop_dir="$(xdg-user-dir DESKTOP)"
+else
+  desktop_dir="$HOME/Desktop"
+fi
 launcher_name="air-ground-perception-system.desktop"
 
 mkdir -p "$applications" "$desktop_dir"

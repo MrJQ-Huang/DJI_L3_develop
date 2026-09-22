@@ -15,6 +15,11 @@ if [[ ! -f /etc/ros/rosdep/sources.list.d/20-default.list ]]; then
   sudo rosdep init
 fi
 rosdep update
-rosdep install --from-paths "$workspace/src" --ignore-src --rosdistro humble -r -y
+# The repository contains the upstream aggregate `nebula` manifest but builds
+# only the Continental stack and the local BEV tools.  Do not pull unrelated
+# LiDAR plugins.  `ament_python` is a colcon build type rather than an apt/rosdep
+# package on Humble, so it also needs to be excluded from dependency resolution.
+rosdep install --from-paths "$workspace/src" --ignore-src --rosdistro humble -r -y \
+  --skip-keys "ament_python nebula_hesai nebula_robosense nebula_velodyne"
 
 echo "ARS548 Nebula dependencies are installed."
