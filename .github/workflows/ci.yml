@@ -28,6 +28,7 @@ jobs:
         run: |
           python -m compileall -q calibration_system
           python -m compileall -q drivers/ars548_nebula/src/nebula_bev_tools/nebula_bev_tools
+          python -m compileall -q tools/cam1_at128p
       - name: Check ARS548 workspace scripts
         run: |
           bash -n drivers/ars548_nebula/scripts/*.sh
@@ -40,6 +41,12 @@ jobs:
           bash -n drivers/hikrobot_mvs/scripts/*.sh
           bash -n scripts/*.sh
           test -f drivers/hikrobot_mvs/README.md
+      - name: Check cam1 AT128P calibration package
+        run: |
+          bash -n tools/cam1_at128p/*.sh tools/cam1_at128p/fast_calib_offline/*.sh
+          test -f tools/cam1_at128p/fast_calib_offline/FAST_CALIB_LICENSE
+          test -f tools/cam1_at128p/fast_calib_offline/generated/manifest.json
+          test -f data/lidar/cam1_at128p_FASTCalib_session02/extrinsics.json
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
       - name: Check command entry points

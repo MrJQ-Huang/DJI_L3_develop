@@ -1,0 +1,254 @@
+status: FAST_CALIB_COMPLETED
+method: HKU-MARS FAST-Calib official numerical core with ROS 2 offline adapter
+upstream_commit: 1018ecfdf9deda51b91a8a11bd11972a0b159008
+source_frame: at128p_lidar
+target_frame: cam1_optical_frame
+equation: p_camera = R @ p_lidar + t
+translation_unit: m
+T_camera_from_lidar:
+- - -0.007036
+  - -0.999363
+  - 0.03498
+  - 0.097702
+- - 0.034984
+  - -0.035205
+  - -0.998768
+  - 0.057922
+- - 0.999363
+  - -0.005804
+  - 0.035209
+  - -0.000684
+- - 0.0
+  - 0.0
+  - 0.0
+  - 1.0
+T_lidar_from_camera:
+- - -0.00703638207975086
+  - 0.03498354676744262
+  - 0.9993632219879809
+  - -0.000655283950068214
+- - -0.9993635027439716
+  - -0.035205447076960696
+  - -0.005803591132317476
+  - 0.09967501319434871
+- - 0.0349795260995782
+  - -0.998767209037077
+  - 0.035209416384826865
+  - 0.05445710786367181
+- - 0.0
+  - 0.0
+  - 0.0
+  - 1.0
+intrinsics_path: data/camera/cam1_parm_inside_DB2189859/calibration_20260918_111338/intrinsics.json
+session_path: external_dataset/cam1_at128p/session_02
+successful_extraction:
+- 1
+- 2
+- 4
+- 5
+- 7
+- 10
+failed_extraction:
+- 3
+- 6
+- 8
+- 9
+training_records:
+- 1
+- 2
+- 4
+- 5
+- 7
+actually_used_by_official_multi:
+- 4
+- 5
+- 7
+held_out:
+- 9
+- 10
+per_scene_metrics:
+- index: 1
+  role: training_not_used_by_official_multi
+  rms_mm: 6.312909952590756
+  max_mm: 8.152498886736362
+  rms_px: 1.9446040000769478
+  max_px: 2.79315638015442
+- index: 2
+  role: training_not_used_by_official_multi
+  rms_mm: 7.470570747797144
+  max_mm: 10.591050328797118
+  rms_px: 2.526089246825993
+  max_px: 3.793596240913701
+- index: 4
+  role: used_by_official_multi
+  rms_mm: 7.569241680436186
+  max_mm: 10.447214592913502
+  rms_px: 1.38300704306588
+  max_px: 1.948443139194175
+- index: 5
+  role: used_by_official_multi
+  rms_mm: 6.512947712458203
+  max_mm: 9.623678795612637
+  rms_px: 1.886552897610888
+  max_px: 3.165364113497001
+- index: 7
+  role: used_by_official_multi
+  rms_mm: 9.833136971083484
+  max_mm: 11.915501411585902
+  rms_px: 1.4464960096178217
+  max_px: 2.328364326741174
+- index: 10
+  role: validation
+  rms_mm: 12.673365648493343
+  max_mm: 13.483966211987118
+  rms_px: 4.996764966275746
+  max_px: 5.522167556475359
+limits:
+- Official multi_scene.cpp uses only the final three training records.
+- Held-out metrics exist only when FAST-Calib independently extracts that held-out
+  scene.
+- Residuals measure feature consistency and are not independent ground-truth extrinsic
+  accuracy.
+- Captures are static-scene paired recordings, not hardware-synchronized exposures.
+- No TF or device configuration is changed automatically.
+scenes:
+- index: 1
+  scene: scene_20260921_172415_357416
+  frames: 102
+  roi_points: 425386
+  roi_source: external_dataset/cam1_at128p/session_02/calibration_results/01/board.npz
+  roi:
+    x_min: 3.3952597427368163
+    x_max: 3.7569173526763917
+    y_min: -0.8320906710624695
+    y_max: 0.9083963584899902
+    z_min: -0.3278571170568466
+    z_max: 0.951952691078186
+  exit_code: 0
+  extraction_ok: true
+- index: 2
+  scene: scene_20260921_172509_390018
+  frames: 102
+  roi_points: 424868
+  roi_source: external_dataset/cam1_at128p/session_02/calibration_results/02/board.npz
+  roi:
+    x_min: 3.1592212963104247
+    x_max: 3.899305696487427
+    y_min: -0.881763334274292
+    y_max: 0.775610203742981
+    z_min: -0.378273184299469
+    z_max: 0.9465541791915894
+  exit_code: 0
+  extraction_ok: true
+- index: 3
+  scene: scene_20260921_172610_655284
+  frames: 98
+  roi_points: 390962
+  roi_source: external_dataset/cam1_at128p/session_02/calibration_results/03/board.npz
+  roi:
+    x_min: 3.163979892730713
+    x_max: 4.037533874511719
+    y_min: -0.5664764893054962
+    y_max: 1.0437760901451112
+    z_min: -0.35650047183036804
+    z_max: 0.9523801159858704
+  exit_code: 3
+  extraction_ok: false
+- index: 4
+  scene: scene_20260921_173710_929541
+  frames: 101
+  roi_points: 372966
+  roi_source: external_dataset/cam1_at128p/session_02/calibration_results/04/board.npz
+  roi:
+    x_min: 3.469550733566284
+    x_max: 4.006104106903076
+    y_min: -1.1150605630874635
+    y_max: 0.5708458971977234
+    z_min: -0.3311026793718338
+    z_max: 0.95865886926651
+  exit_code: 0
+  extraction_ok: true
+- index: 5
+  scene: scene_20260921_174038_450366
+  frames: 102
+  roi_points: 377796
+  roi_source: external_dataset/cam1_at128p/session_02/calibration_results/05/board.npz
+  roi:
+    x_min: 3.3173395442962645
+    x_max: 4.102540369033814
+    y_min: -0.33087247133255004
+    y_max: 1.3077591609954835
+    z_min: -0.3440004986524582
+    z_max: 0.9536816430091858
+  exit_code: 0
+  extraction_ok: true
+- index: 6
+  scene: scene_20260921_174133_559850
+  frames: 102
+  roi_points: 566906
+  roi_source: external_dataset/cam1_at128p/session_02/calibration_results/06/board.npz
+  roi:
+    x_min: 2.6487785625457763
+    x_max: 3.056514139175415
+    y_min: -0.8186337304115295
+    y_max: 0.8977150273323059
+    z_min: -0.4970161271095276
+    z_max: 0.8082340908050537
+  exit_code: 3
+  extraction_ok: false
+- index: 7
+  scene: scene_20260921_174233_106663
+  frames: 101
+  roi_points: 328678
+  roi_source: external_dataset/cam1_at128p/session_02/calibration_results/07/board.npz
+  roi:
+    x_min: 3.971507911682129
+    x_max: 4.400051708221436
+    y_min: -0.7961602759361267
+    y_max: 0.93756192445755
+    z_min: -0.3634590309858322
+    z_max: 0.9614530754089355
+  exit_code: 0
+  extraction_ok: true
+- index: 8
+  scene: scene_20260921_174433_257899
+  frames: 102
+  roi_points: 419344
+  roi_source: external_dataset/cam1_at128p/session_02/calibration_results/08/board.npz
+  roi:
+    x_min: 3.0654658126831054
+    x_max: 3.748324031829834
+    y_min: -0.8241796445846558
+    y_max: 0.9130156588554382
+    z_min: -0.26193518459796905
+    z_max: 0.9097495031356811
+  exit_code: 3
+  extraction_ok: false
+- index: 9
+  scene: scene_20260921_174620_249073
+  frames: 102
+  roi_points: 464598
+  roi_source: external_dataset/cam1_at128p/session_02/calibration_results/09/board.npz
+  roi:
+    x_min: 3.136141662597656
+    x_max: 3.618039245605469
+    y_min: -0.8202847194671631
+    y_max: 0.9123012971878052
+    z_min: -0.36161167442798614
+    z_max: 0.9344485354423523
+  exit_code: 3
+  extraction_ok: false
+- index: 10
+  scene: scene_20260921_174649_948012
+  frames: 102
+  roi_points: 455774
+  roi_source: external_dataset/cam1_at128p/session_02/calibration_results/10/board.npz
+  roi:
+    x_min: 2.9819155979156493
+    x_max: 3.7405127239227296
+    y_min: -1.3081799697875978
+    y_max: 0.3810936760902405
+    z_min: -0.35812995851039886
+    z_max: 0.938966805934906
+  exit_code: 0
+  extraction_ok: true

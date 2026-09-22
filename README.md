@@ -114,6 +114,7 @@ tests/                纯软件自动测试
 - 驱动统一部署：[`drivers/README.md`](drivers/README.md)
 - AT128 驱动接入：[`drivers/hesai_at128/README.md`](drivers/hesai_at128/README.md)
 - 多传感器标定方案历史：[`docs/calibration/linux-handoff.md`](docs/calibration/linux-handoff.md)
+- cam1–AT128P 一键采集与 FAST-Calib：[`tools/cam1_at128p/README.md`](tools/cam1_at128p/README.md)
 
 ## 团队与 Codex
 
