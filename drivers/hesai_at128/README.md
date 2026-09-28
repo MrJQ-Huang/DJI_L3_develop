@@ -33,6 +33,26 @@ The GUI defaults match the verified AT128P setup:
 | Point cloud topic | `/hesai/points` |
 | Frame ID | `hesai_lidar` |
 
+For the current THOR wiring, the AT128 is on `mgbe2_0` while cameras are on
+`mgbe3_0`. NetworkManager profile `agps-at128` assigns `192.168.1.89/32` to
+`mgbe2_0` and routes only `192.168.1.202/32` through it. Keep the camera
+profile on `mgbe3_0`; the LiDAR sends UDP to `192.168.1.88:2369`.
+Linux accepts that local destination on the LiDAR interface; the bridge
+continues binding `192.168.1.88`. Do not also assign `.88` to `mgbe2_0`:
+duplicate interface addresses prevent MVS from discovering the cameras.
+
+Fetch this sensor's own angle correction file after building the driver:
+
+```bash
+docker exec agps /workspace/drivers/hesai_at128/build/at128_fetch_correction \
+  192.168.1.202 \
+  /workspace/drivers/hesai_at128/SDK/correction/angle_correction/AT128P_192.168.1.202_Angle_Correction.dat
+```
+
+The file lives in the local SDK link and is not committed to Git. Fetch it
+again if the SDK location is replaced or the LiDAR unit is changed. The GUI
+and `scripts/start.sh` use this path by default.
+
 The GUI's LiDAR page starts `scripts/start.sh`, which uses a per-user,
 per-port lock so two GUI windows cannot consume the same UDP stream. Stopping
 the page terminates only this computer-side reader; it does not power off or

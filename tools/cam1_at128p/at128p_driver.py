@@ -10,9 +10,11 @@ from pathlib import Path
 
 
 TOPIC = "/at128p/lidar_points"
+LEGACY_START_SCRIPT = Path.home() / "lidar_radar_drive_ubuntu22.04/scripts/start.sh"
 DEFAULT_START_SCRIPT = Path(os.environ.get(
     "AT128P_START_SCRIPT",
-    str(Path.home() / "lidar_radar_drive_ubuntu22.04/scripts/start.sh"),
+    str(LEGACY_START_SCRIPT if LEGACY_START_SCRIPT.is_file()
+        else Path(__file__).resolve().with_name("start_local_lidar.sh")),
 ))
 
 

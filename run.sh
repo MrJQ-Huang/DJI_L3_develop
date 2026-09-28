@@ -45,11 +45,19 @@ case "${1:-}" in
   mvs)
     shift
     mvs_root="$MVS_ROOT"
+    if [[ -d "$mvs_root/lib/64" ]]; then
+      mvs_library_dir="$mvs_root/lib/64"
+    elif [[ -d "$mvs_root/lib/aarch64" ]]; then
+      mvs_library_dir="$mvs_root/lib/aarch64"
+    else
+      echo "MVS library directory not found under $mvs_root" >&2
+      exit 1
+    fi
     export MVCAM_SDK_PATH="$mvs_root"
     export MVCAM_COMMON_RUNENV="$mvs_root/lib"
     export MVCAM_SOFTWARE_LIBENV="$mvs_root/lib"
     export MVCAM_GENICAM_CLPROTOCOL="$mvs_root/lib/CLProtocol"
-    export LD_LIBRARY_PATH="$mvs_root/bin:$mvs_root/lib/64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    export LD_LIBRARY_PATH="$mvs_root/bin:$mvs_library_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
     export QT_QPA_PLATFORM_PLUGIN_PATH="$mvs_root/bin/QtPlugins/platforms"
     cd "$mvs_root/bin"
     exec ./MVS -platform xcb "$@"

@@ -13,11 +13,12 @@ from pathlib import Path
 import shlex
 import signal
 import sys
+from threading import Event
 import time
 
 import cv2
 import numpy as np
-from PyQt5.QtCore import QProcess, QPointF, QRectF, Qt, QTimer
+from PyQt5.QtCore import QProcess, QPointF, QRectF, Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import (QBrush, QColor, QFont, QImage, QKeySequence,
                          QPainter, QPen, QPixmap)
 from PyQt5.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox,
@@ -25,13 +26,13 @@ from PyQt5.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox,
                              QGridLayout, QHeaderView, QLabel, QLineEdit,
                              QMainWindow, QMessageBox,
                              QPlainTextEdit, QPushButton, QSizePolicy, QSlider,
-                             QScrollArea, QShortcut, QSpinBox, QStackedWidget,
+                             QScrollArea, QShortcut, QSpinBox, QStackedWidget, QStyle,
                              QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from calibration_system.camera.intrinsic_calibration import object_grid
 from calibration_system.camera.hikrobot_capture import (
     DEFAULT_MVS, camera_metadata, check, enumerate_cameras, grab_frame,
-    load_sdk, select_camera)
+    load_sdk, select_camera, verify_camera_identity)
 from calibration_system.camera.stereo_dialog import StereoCalibrationDialog
 from calibration_system.core.theme import apply_theme
 from calibration_system.lidar.cam1_at128p_page import Cam1At128pCalibPage
@@ -53,9 +54,17 @@ PAGE_CAMERA = 1
 PAGE_RADAR = 2
 PAGE_LIDAR = 3
 PAGE_CAM_LIDAR = 4
-CAMERA_POSITIONS = {"DB2189859": "cam1", "DB2189878": "cam2"}
-DUAL_PREVIEW_FPS = 6.0
-DUAL_PACKET_DELAY_US = 50.0
+CAMERA_POSITIONS = {
+    "DB2189859": "cam1",
+    "DB2189878": "cam2",
+    "DB2189768": "cam3",
+    "DB2189776": "cam4",
+    "DB2189853": "cam5",
+    "DB2189874": "cam6",
+}
+MAX_CAMERA_STREAMS = 6
+DUAL_PREVIEW_FPS = 30.0
+CAMERA_PACKET_DELAY_TICKS = 400
 
 
 def _page_scroll_container(page):
@@ -151,9 +160,9 @@ def set_frame_rate_state(camera, enabled, fps):
 def configure_packet_pacing(camera, sdk):
     delay = sdk.MVCC_INTVALUE_EX()
     check(camera.MV_CC_GetIntValueEx("GevSCPD", delay), "read packet delay")
-    frequency = sdk.MVCC_INTVALUE_EX()
-    check(camera.MV_CC_GetIntValueEx("GevTimestampTickFrequency", frequency), "read camera clock rate")
-    target = round(float(frequency.nCurValue) * DUAL_PACKET_DELAY_US / 1_000_000)
+    # Verified on the six installed cameras; their timestamp clocks differ,
+    # so timestamp frequency is not a reliable packet-delay conversion.
+    target = CAMERA_PACKET_DELAY_TICKS
     target = max(int(delay.nMin), min(int(delay.nMax), target))
     check(camera.MV_CC_SetIntValueEx("GevSCPD", target), "pace GigE packets")
     return int(delay.nCurValue), target
@@ -164,19 +173,20 @@ def restore_packet_pacing(camera, original_ticks):
 
 
 def unique_camera_serials(cameras):
-    return sorted({entry["serial"] for entry in cameras})
+    return sorted({entry["serial"] for entry in cameras},
+                  key=lambda serial: (CAMERA_POSITIONS.get(serial, "cam9"), serial))
 
 
 def camera_position(serial):
     position = CAMERA_POSITIONS.get(serial)
     if position is None:
-        raise RuntimeError(f"相机 {serial} 尚未绑定 cam1/cam2 物理位置")
+        raise RuntimeError(f"相机 {serial} 尚未绑定物理位置")
     return position
 
 
 def capture_root(folder):
     """A selected camera folder and its parent share the same capture root."""
-    if folder.name.startswith(tuple(f"cam{i}_parm_{kind}_" for i in (1, 2)
+    if folder.name.startswith(tuple(f"{position}_parm_{kind}_" for position in CAMERA_POSITIONS.values()
                                     for kind in ("inside", "outside"))):
         return folder.parent
     return folder
@@ -191,6 +201,82 @@ def capture_directory(folder, serial, kind):
 def new_frame_stats():
     return {name: {"frames": 0, "incomplete": 0, "lost_packets": 0, "read_errors": 0}
             for name in ("camera1", "camera2")}
+
+
+class PreviewCameraWorker(QThread):
+    frame_ready = pyqtSignal(str, object)
+    stream_started = pyqtSignal(str)
+    stream_error = pyqtSignal(str, str)
+
+    def __init__(self, sdk, selected, parent=None):
+        super().__init__(parent)
+        self.sdk = sdk
+        self.selected = selected
+        self.serial = selected["serial"]
+        self.active = False
+        self._stop = Event()
+
+    def request_stop(self):
+        self._stop.set()
+
+    def run(self):
+        camera = None
+        created = opened = grabbing = False
+        original_trigger = original_rate = original_delay = None
+        try:
+            camera = self.sdk.MvCamera()
+            check(camera.MV_CC_CreateHandle(self.selected["device_info"]), "create preview handle")
+            created = True
+            check(camera.MV_CC_OpenDevice(self.sdk.MV_ACCESS_Exclusive, 0), "open preview camera")
+            opened = True
+            verify_camera_identity(camera, self.sdk, self.serial)
+            trigger = self.sdk.MVCC_ENUMVALUE()
+            if camera.MV_CC_GetEnumValue("TriggerMode", trigger) == 0:
+                original_trigger = int(trigger.nCurValue)
+            check(camera.MV_CC_SetEnumValue("TriggerMode", self.sdk.MV_TRIGGER_MODE_OFF),
+                  "disable preview trigger")
+            original_rate = frame_rate_state(camera, self.sdk)
+            set_frame_rate_state(camera, True, DUAL_PREVIEW_FPS)
+            original_delay, _ = configure_packet_pacing(camera, self.sdk)
+            if self._stop.is_set():
+                return
+            check(camera.MV_CC_StartGrabbing(), "start preview camera")
+            grabbing = True
+            self.active = True
+            self.stream_started.emit(self.serial)
+            while not self._stop.is_set():
+                started = time.monotonic()
+                try:
+                    frame, info = grab_frame(camera, self.sdk, 100)
+                    if not info["lost_packets"] and not self._stop.is_set():
+                        self.frame_ready.emit(self.serial, frame)
+                except RuntimeError:
+                    pass
+                self._stop.wait(max(0.0, 1.0 / DUAL_PREVIEW_FPS - (time.monotonic() - started)))
+        except (RuntimeError, OSError, ValueError) as exc:
+            if not self._stop.is_set():
+                self.stream_error.emit(self.serial, str(exc))
+        finally:
+            self.active = False
+            if camera is not None:
+                operations = []
+                if grabbing:
+                    operations.append(lambda: camera.MV_CC_StopGrabbing())
+                if opened:
+                    if original_rate is not None:
+                        operations.append(lambda: set_frame_rate_state(camera, *original_rate))
+                    if original_delay is not None:
+                        operations.append(lambda: restore_packet_pacing(camera, original_delay))
+                    if original_trigger is not None:
+                        operations.append(lambda: camera.MV_CC_SetEnumValue("TriggerMode", original_trigger))
+                    operations.append(lambda: camera.MV_CC_CloseDevice())
+                if created:
+                    operations.append(lambda: camera.MV_CC_DestroyHandle())
+                for operation in operations:
+                    try:
+                        operation()
+                    except (RuntimeError, OSError):
+                        pass
 
 
 def next_frame_path(folder):
@@ -593,6 +679,13 @@ class JointCalibrationWindow(QMainWindow):
         self.sdk = None
         self.camera = None
         self.secondary_camera = None
+        self.preview_workers = {}
+        self._stopping_preview_workers = {}
+        self._all_sensors_requested = False
+        self._sensor_start_queue = deque()
+        self._sensor_start_timer = QTimer(self)
+        self._sensor_start_timer.setInterval(150)
+        self._sensor_start_timer.timeout.connect(self._start_next_sensor_camera)
         self.cameras = []
         self.selected = None
         self.secondary_selected = None
@@ -612,6 +705,7 @@ class JointCalibrationWindow(QMainWindow):
         self.output_dir = None
         self.intrinsics_path = None
         self.intrinsics = None
+        self.camera_intrinsics_paths = {}
         self.calibration_process = None
         self.calibration_output = None
         self.stereo_dialog = None
@@ -794,7 +888,7 @@ class JointCalibrationWindow(QMainWindow):
 
         preview_panel = Panel(root, "visualPanel")
         preview_panel.setMinimumHeight(320)
-        preview_panel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        preview_panel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         preview_layout = QVBoxLayout(preview_panel)
         preview_layout.setContentsMargins(12, 10, 12, 12)
         preview_layout.setSpacing(6)
@@ -820,11 +914,10 @@ class JointCalibrationWindow(QMainWindow):
         self.video_label = QLabel("等待相机画面")
         self.video_label.setObjectName("cameraViewport")
         self.video_label.setAlignment(Qt.AlignCenter)
-        # The pixmap is fitted to the current label size when a frame arrives.
-        # Let the layout determine the viewport size on both laptop and wide
-        # desktop windows instead of imposing a fixed preview height.
-        self.video_label.setMinimumSize(0, 0)
-        self.video_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        # Ignore pixmap size hints: incoming frames must not grow the layout.
+        self.video_label.setMinimumWidth(0)
+        self.video_label.setFixedHeight(360)
+        self.video_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         primary_video.addWidget(self.video_label, 1)
         self.preview_grid.addLayout(primary_video, 0, 0)
 
@@ -838,8 +931,9 @@ class JointCalibrationWindow(QMainWindow):
         self.secondary_video_label = QLabel("等待第二台相机画面")
         self.secondary_video_label.setObjectName("cameraViewport")
         self.secondary_video_label.setAlignment(Qt.AlignCenter)
-        self.secondary_video_label.setMinimumSize(0, 0)
-        self.secondary_video_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.secondary_video_label.setMinimumWidth(0)
+        self.secondary_video_label.setFixedHeight(360)
+        self.secondary_video_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         secondary_video.addWidget(self.secondary_video_label, 1)
         self.secondary_video_panel = QWidget()
         self.secondary_video_panel.setLayout(secondary_video)
@@ -965,7 +1059,9 @@ class JointCalibrationWindow(QMainWindow):
         self.pages.setObjectName("pageStack")
         self.pages.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.pages.setMinimumSize(0, 0)
-        self.overview_page = OverviewPage(self)
+        self.overview_page = OverviewPage(
+            self, camera_positions={serial: int(position[3:])
+                                    for serial, position in CAMERA_POSITIONS.items()})
         self.pages.addWidget(_page_scroll_container(self.overview_page))
         self.pages.addWidget(_page_scroll_container(root))
         self.radar_page = RadarPage(self)
@@ -1001,10 +1097,13 @@ class JointCalibrationWindow(QMainWindow):
         self.setCentralWidget(shell)
 
         self.overview_page.page_requested.connect(self.show_page)
+        self.overview_page.camera_connection_requested.connect(self.toggle_overview_camera)
+        self.overview_page.sensors_toggle_requested.connect(self.toggle_all_sensors)
         self.lidar_page.controller.status.connect(self.on_lidar_status)
         self.lidar_page.controller.active_changed.connect(
             lambda _active: self.update_sensor_statuses())
         self.cam_lidar_page.status.connect(self.set_status)
+        self.cam_lidar_page.camera_frame.connect(self.overview_page.set_camera_frame)
         self.cam_lidar_page.active_changed.connect(
             lambda _active: self.update_sensor_statuses())
 
@@ -1127,7 +1226,8 @@ class JointCalibrationWindow(QMainWindow):
         if not hasattr(self, "overview_page"):
             return
 
-        if self.camera is not None:
+        if self.camera is not None or self.secondary_camera is not None or any(
+                worker.active for worker in self.preview_workers.values()):
             camera_value, camera_detail, camera_state = "在线", "MVS 正在取帧", "online"
         elif self.sdk is not None:
             camera_value, camera_detail, camera_state = "待连接", "MVS SDK 已加载", "neutral"
@@ -1867,7 +1967,8 @@ class JointCalibrationWindow(QMainWindow):
     def update_controls(self):
         connected = self.camera is not None
         self.connect_button.setText("断开相机" if connected else "连接相机")
-        self.connect_button.setEnabled(connected or self.camera_combo.count() > 0)
+        self.connect_button.setEnabled(connected or (self.camera_combo.count() > 0 and
+                                        len(self.connected_camera_serials()) < MAX_CAMERA_STREAMS))
         self.refresh_button.setEnabled(self.sdk is not None)
         self.camera_combo.setEnabled(not connected)
         dual_expected = self.pair_toggle.isChecked() and len(unique_camera_serials(self.cameras)) >= 2
@@ -1908,16 +2009,270 @@ class JointCalibrationWindow(QMainWindow):
             self.set_status(f"枚举相机失败：{exc}")
         self.update_controls()
 
+    def _radar_is_running(self):
+        return any(process is not None and process.state() != QProcess.NotRunning
+                   for process in (self.radar_probe_process, self.radar_driver_process,
+                                   self.radar_process, self.radar_pointcloud_process))
+
+    def refresh_sensor_toggle(self):
+        cameras = self.connected_camera_serials()
+        targets = set(unique_camera_serials(self.cameras)[:MAX_CAMERA_STREAMS])
+        lidar = self.lidar_page.controller.active or self.cam_lidar_page.lidar_controller.active
+        radar = self._radar_is_running()
+        if not cameras and not lidar and not radar and not self._sensor_start_queue:
+            self._all_sensors_requested = False
+        enabled = self._all_sensors_requested or (
+            bool(targets) and targets <= cameras and lidar and radar)
+        button = self.overview_page.header.sensors_button
+        button.setText("一键断开" if enabled else "一键启用")
+        button.setProperty("disconnectSensors", enabled)
+        button.setIcon(self.style().standardIcon(QStyle.SP_MediaStop if enabled else QStyle.SP_MediaPlay))
+        button.setToolTip("断开全部传感器" if enabled else "启用六路相机、AT128 和 ARS548")
+        button.setEnabled(not self._stopping_preview_workers and
+                          not self.lidar_page.controller.stopping and
+                          not self.cam_lidar_page.lidar_controller.stopping)
+
+    def toggle_all_sensors(self):
+        self.refresh_sensor_toggle()
+        if self.overview_page.header.sensors_button.property("disconnectSensors"):
+            self._sensor_start_timer.stop()
+            self._sensor_start_queue.clear()
+            self._all_sensors_requested = False
+            for serial in list(self.preview_workers):
+                self.stop_preview_camera(serial)
+            self._clear_pair_capture()
+            self.disconnect_camera()
+            self.cam_lidar_page.disconnect_camera()
+            self.cam_lidar_page.stop_preview()
+            self.cam_lidar_page.lidar_controller.stop()
+            self.lidar_page.rosbag.stop_record()
+            self.lidar_page.controller.stop()
+            self.stop_radar()
+            self.set_status("已请求断开全部传感器")
+        else:
+            self.refresh_cameras()
+            self._sensor_start_queue = deque(
+                serial for serial in unique_camera_serials(self.cameras)[:MAX_CAMERA_STREAMS]
+                if serial not in self.connected_camera_serials())
+            self._all_sensors_requested = True
+            if not (self.lidar_page.controller.active or self.cam_lidar_page.lidar_controller.active):
+                self.lidar_page.start()
+            if not self._radar_is_running():
+                self.start_radar()
+            if self._sensor_start_queue:
+                self._sensor_start_timer.start()
+            self.set_status("正在启用全部传感器；各设备状态显示在总览中")
+        self.refresh_sensor_toggle()
+
+    def _start_next_sensor_camera(self):
+        if not self._sensor_start_queue:
+            self._sensor_start_timer.stop()
+            return
+        serial = self._sensor_start_queue.popleft()
+        if serial not in self.connected_camera_serials():
+            self.toggle_overview_camera(serial)
+        if not self._sensor_start_queue:
+            self._sensor_start_timer.stop()
+        self.refresh_sensor_toggle()
+
     def toggle_camera(self):
         if self.camera is None:
             self.connect_camera()
         else:
             self.disconnect_camera()
 
+    def connected_camera_serials(self):
+        serials = set(self.preview_workers) | set(self._stopping_preview_workers)
+        for camera, selected in ((self.camera, self.selected),
+                                 (self.secondary_camera, self.secondary_selected),
+                                 (getattr(self.cam_lidar_page, "camera", None),
+                                  getattr(self.cam_lidar_page, "camera_selected", None))):
+            if camera is not None and selected is not None:
+                serials.add(selected["serial"])
+        return serials
+
+    def start_preview_camera(self, serial):
+        if serial in self.connected_camera_serials():
+            self.set_status(f"相机 {serial} 已连接或正在关闭")
+            return
+        if len(self.connected_camera_serials()) >= MAX_CAMERA_STREAMS:
+            self.set_status("六路相机已连接，请先断开一路")
+            return
+        try:
+            selected = select_camera(self.cameras, serial)
+        except RuntimeError as exc:
+            self.set_status(f"未检测到相机 {serial}：{exc}")
+            return
+        worker = PreviewCameraWorker(self.sdk, selected, self)
+        self.preview_workers[serial] = worker
+        worker.frame_ready.connect(
+            lambda emitted_serial, frame, source=worker:
+            self._on_preview_frame(source, emitted_serial, frame))
+        worker.stream_started.connect(
+            lambda emitted_serial, source=worker: self._on_preview_started(source, emitted_serial))
+        worker.stream_error.connect(
+            lambda emitted_serial, message, source=worker:
+            self._on_preview_error(source, emitted_serial, message))
+        worker.finished.connect(lambda source=worker: self._on_preview_finished(source))
+        worker.start()
+        self.set_status(f"正在连接相机 {serial}")
+        self.update_controls()
+
+    def stop_preview_camera(self, serial, wait=False):
+        worker = self.preview_workers.pop(serial, None)
+        if worker is None:
+            return True
+        self._stopping_preview_workers[serial] = worker
+        worker.request_stop()
+        self.overview_page.clear_camera_frame(serial)
+        self.update_controls()
+        if wait:
+            if not worker.wait(5000):
+                self.set_status(f"相机 {serial} 仍在关闭，请稍后重试")
+                return False
+            self._stopping_preview_workers.pop(serial, None)
+        return True
+
+    def _on_preview_frame(self, worker, serial, frame):
+        if self.preview_workers.get(serial) is worker and worker.active:
+            self.overview_page.set_camera_frame(serial, frame)
+
+    def _on_preview_started(self, worker, serial):
+        if self.preview_workers.get(serial) is worker:
+            self.set_status(f"已连接相机 {serial}")
+            self.update_controls()
+
+    def _on_preview_error(self, worker, serial, message):
+        if self.preview_workers.get(serial) is worker:
+            self.set_status(f"相机 {serial} 连接失败：{message}")
+
+    def _on_preview_finished(self, worker):
+        serial = worker.serial
+        if self.preview_workers.get(serial) is worker:
+            del self.preview_workers[serial]
+        if self._stopping_preview_workers.get(serial) is worker:
+            del self._stopping_preview_workers[serial]
+        if serial not in self.connected_camera_serials():
+            self.overview_page.clear_camera_frame(serial)
+        worker.deleteLater()
+        self.update_controls()
+
+    def stop_all_preview_cameras(self):
+        workers = list(self.preview_workers.values()) + list(self._stopping_preview_workers.values())
+        for worker in workers:
+            worker.request_stop()
+        for worker in workers:
+            worker.wait()
+        self.preview_workers.clear()
+        self._stopping_preview_workers.clear()
+
+    def toggle_overview_camera(self, serial):
+        if not serial:
+            return
+        calibration = self.cam_lidar_page
+        if serial in self.preview_workers:
+            self.stop_preview_camera(serial)
+            self.set_status(f"正在断开相机 {serial}")
+        elif serial in self._stopping_preview_workers:
+            self.set_status(f"相机 {serial} 正在关闭")
+        elif (calibration.camera is not None and calibration.camera_selected is not None
+                and calibration.camera_selected["serial"] == serial):
+            calibration.disconnect_camera()
+            self.set_status(f"已断开相机 {serial}")
+        elif self.secondary_selected is not None and self.secondary_selected["serial"] == serial:
+            self._clear_pair_capture()
+            self.disable_dual_preview()
+            self.set_status(f"已断开相机 {serial}")
+        elif self.selected is not None and self.selected["serial"] == serial:
+            self._clear_pair_capture()
+            if self.secondary_camera is None:
+                self.disconnect_camera()
+            else:
+                self._disconnect_primary_keep_secondary()
+            self.set_status(f"已断开相机 {serial}")
+        elif self.camera is None:
+            index = self.camera_combo.findData(serial)
+            if index < 0:
+                self.refresh_cameras()
+                index = self.camera_combo.findData(serial)
+            if index < 0:
+                self.set_status(f"未检测到相机 {serial}")
+                return
+            self._clear_pair_capture()
+            self.camera_combo.setCurrentIndex(index)
+            self.connect_camera()
+        elif self.secondary_camera is None:
+            self.enable_dual_preview(serial=serial)
+        else:
+            self.start_preview_camera(serial)
+        self.update_controls()
+
+    def _clear_pair_capture(self):
+        self.pair_toggle.blockSignals(True)
+        self.pair_toggle.setChecked(False)
+        self.pair_toggle.blockSignals(False)
+        self.pair_spin.setEnabled(False)
+        self.update_directory_label()
+
+    def _disconnect_primary_keep_secondary(self):
+        # Transfer ownership before closing the old primary via the secondary cleanup.
+        self.timer.stop()
+        for primary, secondary in (
+                ("camera", "secondary_camera"), ("selected", "secondary_selected"),
+                ("trigger_original", "secondary_trigger_original"),
+                ("primary_rate_before_dual", "secondary_rate_before_dual"),
+                ("primary_packet_delay_before_dual", "secondary_packet_delay_before_dual")):
+            old = getattr(self, primary)
+            setattr(self, primary, getattr(self, secondary))
+            setattr(self, secondary, old)
+        self.intrinsics = None
+        self.intrinsics_path = self.camera_intrinsics_paths.get(self.selected["serial"])
+        self.pose_visualization = self.pose_future = None
+        self.disable_dual_preview()
+        self.camera_combo.setCurrentIndex(self.camera_combo.findData(self.selected["serial"]))
+        try:
+            self._refresh_primary_camera_controls()
+        except (RuntimeError, OSError, ValueError, KeyError) as exc:
+            self.set_status(f"相机继续采集，控件更新失败：{exc}")
+        self.timer.start(50)
+        self.update_directory_label()
+        self.update_controls()
+
+    def _refresh_primary_camera_controls(self):
+        gain = self.sdk.MVCC_FLOATVALUE()
+        check(self.camera.MV_CC_GetFloatValue("Gain", gain), "read gain")
+        self.gain_min, self.gain_max = float(gain.fMin), float(gain.fMax)
+        self.last_gain_requested = None
+        self.setting_gain_slider = True
+        self.gain_slider.setRange(0, max(1, round((self.gain_max - self.gain_min) * 10)))
+        self.gain_spin.setRange(self.gain_min, self.gain_max)
+        self.setting_gain_slider = False
+        self.update_gain_display(float(gain.fCurValue))
+        settings = camera_metadata(self.camera, self.sdk)
+        path = self.camera_intrinsics_paths.get(self.selected["serial"], self.intrinsics_path)
+        self.intrinsics = None
+        self.intrinsics_label.setText("当前相机尚未选择匹配内参")
+        if path:
+            try:
+                self.set_intrinsics(path, self.selected, settings)
+            except (RuntimeError, KeyError, ValueError) as exc:
+                self.set_status(f"当前相机不能使用已选内参：{exc}")
+        if self.intrinsics is None:
+            candidates = find_intrinsics_files(self.selected, settings, self.output_dir)
+            recommended = next((path for path, _ in candidates if "calibration_recommended" in str(path)), None)
+            chosen = recommended or (candidates[0][0] if len(candidates) == 1 else None)
+            if chosen is not None:
+                self.set_intrinsics(chosen, self.selected, settings)
+            elif candidates:
+                self.set_status(f"找到 {len(candidates)} 份内参；点击“查找已有内参”选择")
+
     def connect_camera(self):
         serial = self.camera_combo.currentData()
         if self.sdk is None or not serial:
             self.set_status("请先选择相机")
+            return
+        if serial in self.connected_camera_serials() or len(self.connected_camera_serials()) >= MAX_CAMERA_STREAMS:
+            self.set_status(f"相机 {serial} 已连接，或六路采集已满")
             return
         try:
             self.selected = select_camera(self.cameras, serial)
@@ -1931,6 +2286,7 @@ class JointCalibrationWindow(QMainWindow):
             self.camera = self.sdk.MvCamera()
             check(self.camera.MV_CC_CreateHandle(self.selected["device_info"]), "create camera handle")
             check(self.camera.MV_CC_OpenDevice(self.sdk.MV_ACCESS_Exclusive, 0), "open camera")
+            verify_camera_identity(self.camera, self.sdk, serial)
             trigger = self.sdk.MVCC_ENUMVALUE()
             if self.camera.MV_CC_GetEnumValue("TriggerMode", trigger) == 0:
                 self.trigger_original = int(trigger.nCurValue)
@@ -1938,32 +2294,7 @@ class JointCalibrationWindow(QMainWindow):
             gain_auto = self.sdk.MVCC_ENUMVALUE()
             if self.camera.MV_CC_GetEnumValue("GainAuto", gain_auto) == 0 and gain_auto.nCurValue != 0:
                 check(self.camera.MV_CC_SetEnumValue("GainAuto", 0), "disable automatic gain")
-            gain = self.sdk.MVCC_FLOATVALUE()
-            check(self.camera.MV_CC_GetFloatValue("Gain", gain), "read gain")
-            self.gain_min, self.gain_max = float(gain.fMin), float(gain.fMax)
-            self.last_gain_requested = None
-            self.setting_gain_slider = True
-            self.gain_slider.setRange(0, max(1, round((self.gain_max - self.gain_min) * 10)))
-            self.gain_spin.setRange(self.gain_min, self.gain_max)
-            self.setting_gain_slider = False
-            self.update_gain_display(float(gain.fCurValue))
-            settings = camera_metadata(self.camera, self.sdk)
-            if self.intrinsics_path:
-                try:
-                    self.set_intrinsics(self.intrinsics_path, self.selected, settings)
-                except (RuntimeError, KeyError, ValueError) as exc:
-                    self.intrinsics = None
-                    self.intrinsics_label.setText("当前相机尚未选择匹配内参")
-                    self.set_status(f"当前相机不能使用已选内参：{exc}")
-            if self.intrinsics is None:
-                candidates = find_intrinsics_files(self.selected, settings, self.output_dir)
-                recommended = next((path for path, _ in candidates if "calibration_recommended" in str(path)), None)
-                chosen = recommended or (candidates[0][0] if len(candidates) == 1 else None)
-                if chosen is not None:
-                    self.set_intrinsics(chosen, self.selected, settings)
-                    self.set_status(f"已自动载入此相机的内参：{chosen}")
-                elif candidates:
-                    self.set_status(f"找到 {len(candidates)} 份内参；点击“查找已有内参”选择")
+            self._refresh_primary_camera_controls()
             check(self.camera.MV_CC_StartGrabbing(), "start grabbing")
             self.timer.start()
             self.set_status(f"已连接 {self.selected['model']} / {serial}")
@@ -1976,6 +2307,7 @@ class JointCalibrationWindow(QMainWindow):
         self.update_controls()
 
     def disconnect_camera(self):
+        primary_serial = self.selected["serial"] if self.selected is not None else None
         self.timer.stop()
         self.disable_dual_preview(restart_primary=False)
         if self.camera is not None:
@@ -1994,6 +2326,8 @@ class JointCalibrationWindow(QMainWindow):
                     self.set_status(f"关闭相机时出错：{exc}")
         self.camera = None
         self.selected = None
+        if primary_serial:
+            self.overview_page.clear_camera_frame(primary_serial)
         self.current_frame = None
         self.current_frame_info = None
         self.current_frame_host_ns = None
@@ -2024,8 +2358,8 @@ class JointCalibrationWindow(QMainWindow):
         # width, while two cameras divide the same row evenly.
         self.preview_grid.setColumnStretch(0, 1)
         self.preview_grid.setColumnStretch(1, 1 if enabled else 0)
-        self.video_label.setMinimumSize(0, 0)
-        self.secondary_video_label.setMinimumSize(0, 0)
+        self.video_label.setMinimumWidth(0)
+        self.secondary_video_label.setMinimumWidth(0)
         self.primary_video_title.setText(
             f"{camera_position(self.selected['serial'])}：{self.selected['serial']}" if self.selected else "")
         self.secondary_video_title.setText(
@@ -2038,8 +2372,8 @@ class JointCalibrationWindow(QMainWindow):
         if not enabled:
             self.secondary_video_label.clear()
 
-    def enable_dual_preview(self):
-        if self.camera is None or self.secondary_camera is not None or not self.pair_toggle.isChecked():
+    def enable_dual_preview(self, serial=None):
+        if self.camera is None or self.secondary_camera is not None or (serial is None and not self.pair_toggle.isChecked()):
             return
         serials = [serial for serial in unique_camera_serials(self.cameras) if serial != self.selected["serial"]]
         if not serials:
@@ -2051,7 +2385,16 @@ class JointCalibrationWindow(QMainWindow):
         secondary_rate_before_dual = None
         secondary_packet_delay_before_dual = None
         try:
-            selected = select_camera(self.cameras, serials[0])
+            selected = select_camera(self.cameras, serial or serials[0])
+            if selected["serial"] in self.preview_workers:
+                if not self.stop_preview_camera(selected["serial"], wait=True):
+                    return
+            elif selected["serial"] in self.connected_camera_serials():
+                self.set_status(f"相机 {selected['serial']} 已在其他工作台连接")
+                return
+            elif len(self.connected_camera_serials()) >= MAX_CAMERA_STREAMS:
+                self.set_status("六路相机已连接，请先断开一路")
+                return
             self.timer.stop()
             check(self.camera.MV_CC_StopGrabbing(), "stop camera 1 for dual preview")
             primary_stopped = True
@@ -2066,6 +2409,7 @@ class JointCalibrationWindow(QMainWindow):
             created = True
             check(secondary.MV_CC_OpenDevice(self.sdk.MV_ACCESS_Exclusive, 0), "open camera 2")
             opened = True
+            verify_camera_identity(secondary, self.sdk, selected["serial"])
             trigger = self.sdk.MVCC_ENUMVALUE()
             secondary_trigger_original = (int(trigger.nCurValue) if
                                           secondary.MV_CC_GetEnumValue("TriggerMode", trigger) == 0 else None)
@@ -2097,10 +2441,10 @@ class JointCalibrationWindow(QMainWindow):
                 self.secondary_gain_spin.blockSignals(False)
                 self.secondary_gain_actual.setText(f"实际 {gain.fCurValue:.4f}")
             self.set_dual_layout(True)
-            self.timer.setInterval(165)
+            self.timer.setInterval(round(1000 / DUAL_PREVIEW_FPS))
             self.timer.start()
             self.set_status(f"双相机预览：{self.selected['serial']} | {selected['serial']}，"
-                            f"均限速 {DUAL_PREVIEW_FPS:g} fps，包间隔 {DUAL_PACKET_DELAY_US:g} µs")
+                            f"均限速 {DUAL_PREVIEW_FPS:g} fps，包间隔 {CAMERA_PACKET_DELAY_TICKS} ticks")
         except (RuntimeError, OSError, ValueError) as exc:
             cleanup_errors = []
             steps = []
@@ -2140,6 +2484,8 @@ class JointCalibrationWindow(QMainWindow):
         self.update_controls()
 
     def disable_dual_preview(self, restart_primary=True):
+        secondary_serial = (self.secondary_selected["serial"]
+                            if self.secondary_selected is not None else None)
         if self.secondary_camera is not None:
             secondary = self.secondary_camera
             self.secondary_camera = None
@@ -2157,6 +2503,8 @@ class JointCalibrationWindow(QMainWindow):
                 except Exception as exc:
                     self.set_status(f"关闭第二台相机时出错：{exc}")
         self.secondary_selected = None
+        if secondary_serial:
+            self.overview_page.clear_camera_frame(secondary_serial)
         self.secondary_rate_before_dual = None
         self.secondary_packet_delay_before_dual = None
         self.secondary_trigger_original = None
@@ -2253,6 +2601,7 @@ class JointCalibrationWindow(QMainWindow):
         if info is not None and not info["lost_packets"]:
             self.current_frame, self.current_frame_info = frame, info
             self.current_frame_host_ns = time.time_ns()
+            self.overview_page.set_camera_frame(self.selected["serial"], frame)
             display = frame
             if self.pose_toggle.isChecked() and self.intrinsics is not None:
                 if self.pose_future is not None and self.pose_future.done():
@@ -2278,6 +2627,7 @@ class JointCalibrationWindow(QMainWindow):
             if second_info is not None and not second_info["lost_packets"]:
                 self.secondary_frame, self.secondary_frame_info = second_frame, second_info
                 self.secondary_frame_host_ns = time.time_ns()
+                self.overview_page.set_camera_frame(self.secondary_selected["serial"], second_frame)
                 self.display_frame(self.secondary_video_label, second_frame)
         summaries = []
         for name, label in (("camera1", "相机 1"), ("camera2", "相机 2")):
@@ -2305,7 +2655,7 @@ class JointCalibrationWindow(QMainWindow):
         height, width = rgb.shape[:2]
         qimage = QImage(rgb.data, width, height, rgb.strides[0], QImage.Format_RGB888).copy()
         label.setPixmap(QPixmap.fromImage(qimage).scaled(
-            label.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            label.contentsRect().size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
 
     @staticmethod
     def process_pose_frame(frame, K, D, square_mm):
@@ -2518,6 +2868,7 @@ class JointCalibrationWindow(QMainWindow):
                     raise RuntimeError(f"当前相机的 {key} 与内参标定时不一致")
         self.intrinsics = intrinsics
         self.intrinsics_path = path
+        self.camera_intrinsics_paths[intrinsics[0]["camera_serial"]] = path
         self.pose_visualization = None
         self.pose_future = None
         self.intrinsics_label.setText(str(path))
@@ -2594,6 +2945,8 @@ class JointCalibrationWindow(QMainWindow):
             if answer != QMessageBox.Yes:
                 event.ignore()
                 return
+        self._sensor_start_timer.stop()
+        self._sensor_start_queue.clear()
         if running_intrinsics:
             self.calibration_process.terminate()
             self.calibration_process.waitForFinished(2000)
@@ -2605,6 +2958,7 @@ class JointCalibrationWindow(QMainWindow):
             self.radar_reacquire_process.terminate()
             self.radar_reacquire_process.waitForFinished(1000)
         self.stop_radar()
+        self.stop_all_preview_cameras()
         self.disconnect_camera()
         self.lidar_page.shutdown()
         if hasattr(self, "cam_lidar_page"):

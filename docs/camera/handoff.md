@@ -31,7 +31,7 @@ cd air_ground_perception_system
 sudo apt install python3-opencv python3-numpy python3-pyqt5
 ```
 
-从海康机器人取得与系统架构匹配的 MVS SDK，把它安装或解压到 `$HOME/.local/opt/MVS-5.0.1`，确认存在 `lib/64/libMvCameraControl.so` 和 `Samples/64/Python/MvImport/`。SDK/驱动压缩包未提交到 GitHub。若使用其他位置，可 `export MVS_ROOT=/实际/MVS/目录`。本机用普通网口与 SDK 取帧，无须先启动单独的内核驱动。
+从海康机器人取得与系统架构匹配的 MVS SDK。ARM64/aarch64 版本应确认存在 `lib/aarch64/libMvCameraControl.so` 和 `Samples/aarch64/Python/MvImport/`；x86_64 版本对应路径为 `lib/64` 和 `Samples/64`。SDK/驱动压缩包未提交到 GitHub。若使用其他位置，可 `export MVS_ROOT=/实际/MVS/目录`。本机用普通网口与 SDK 取帧，无须先启动单独的内核驱动。
 
 ```bash
 ip -br link show enp88s0              # 队友机器替换为自己的网卡名

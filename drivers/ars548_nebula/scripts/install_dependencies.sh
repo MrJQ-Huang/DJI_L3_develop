@@ -14,7 +14,8 @@ fi
 if [[ ! -f /etc/ros/rosdep/sources.list.d/20-default.list ]]; then
   sudo rosdep init
 fi
-rosdep update
+sed -i '/^gbpdistro /d' /etc/ros/rosdep/sources.list.d/20-default.list
+rosdep update --rosdistro humble
 # The repository contains the upstream aggregate `nebula` manifest but builds
 # only the Continental stack and the local BEV tools.  Do not pull unrelated
 # LiDAR plugins.  `ament_python` is a colcon build type rather than an apt/rosdep

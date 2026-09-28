@@ -27,6 +27,27 @@ tracked. Raw radar bags also remain outside Git.
 The network values are stored in
 `src/nebula_continental/nebula_continental/config/ARS548.param.yaml`.
 
+On the current THOR installation, six cameras share the switch on `mgbe3_0`.
+AT128 and ARS548 share the switch on `mgbe2_0`. ARS548 packets carry VLAN ID
+`19`; NetworkManager profile `agps-ars548` creates `ars548.19` on `mgbe2_0`,
+assigns `10.13.1.166/24`, and routes `224.0.2.2/32` through that VLAN.
+The profile autoconnects and does not install a default route. AT128 continues
+using the untagged parent interface and its existing device route.
+
+To reproduce this host configuration (only if the profile does not exist):
+
+```bash
+sudo nmcli connection add type vlan con-name agps-ars548 \
+  ifname ars548.19 dev mgbe2_0 id 19 \
+  ipv4.method manual ipv4.addresses 10.13.1.166/24 \
+  ipv4.routes 224.0.2.2/32 ipv4.never-default yes \
+  ipv6.method disabled connection.autoconnect yes
+sudo nmcli connection up agps-ars548
+```
+
+Run these network commands on the host. On THOR, run the driver scripts
+inside the `agps` container, where ROS 2 and the workspace are installed.
+
 ## First-time setup
 
 Run from the project root:

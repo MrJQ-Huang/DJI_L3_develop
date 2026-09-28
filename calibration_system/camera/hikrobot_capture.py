@@ -30,9 +30,16 @@ DEFAULT_MVS = default_mvs_root()
 
 def load_sdk(root):
     root = Path(root).expanduser().resolve()
-    sample = root / "Samples/64/Python/MvImport"
-    library = root / "lib/64"
-    if not sample.is_dir() or not (library / "libMvCameraControl.so").exists():
+    candidates = (
+        (root / "Samples/64/Python/MvImport", root / "lib/64"),
+        (root / "Samples/aarch64/Python/MvImport", root / "lib/aarch64"),
+    )
+    sample, library = next(
+        ((sample, library) for sample, library in candidates
+         if sample.is_dir() and (library / "libMvCameraControl.so").exists()),
+        (None, None),
+    )
+    if sample is None or library is None:
         raise RuntimeError(f"MVS SDK not found at {root}")
     os.environ["MVCAM_COMMON_RUNENV"] = str(root / "lib")
     os.environ["LD_LIBRARY_PATH"] = str(library) + ":" + os.environ.get("LD_LIBRARY_PATH", "")
@@ -62,7 +69,9 @@ def enumerate_cameras(sdk):
     check(sdk.MvCamera.MV_CC_EnumDevices(sdk.MV_GIGE_DEVICE, devices), "enumerate GigE cameras")
     cameras = []
     for index in range(devices.nDeviceNum):
-        info = ctypes.cast(devices.pDeviceInfo[index], ctypes.POINTER(sdk.MV_CC_DEVICE_INFO)).contents
+        source = ctypes.cast(devices.pDeviceInfo[index], ctypes.POINTER(sdk.MV_CC_DEVICE_INFO)).contents
+        info = sdk.MV_CC_DEVICE_INFO()
+        ctypes.memmove(ctypes.byref(info), ctypes.byref(source), ctypes.sizeof(info))
         gig = info.SpecialInfo.stGigEInfo
         cameras.append({
             "index": index,
@@ -153,6 +162,16 @@ def select_camera(cameras, serial=None, index=None):
         except ValueError:
             pass
     return matches[0]
+
+
+def verify_camera_identity(cam, sdk, expected_serial):
+    """Reject a handle whose opened device differs from the selected serial."""
+    info = sdk.MV_CC_DEVICE_INFO()
+    check(cam.MV_CC_GetDeviceInfo(info), "read opened camera identity")
+    actual_serial = decode(info.SpecialInfo.stGigEInfo.chSerialNumber)
+    if actual_serial != expected_serial:
+        raise RuntimeError(
+            f"相机序列号不匹配：请求 {expected_serial}，实际打开 {actual_serial or '未知'}")
 
 
 def main():

@@ -19,9 +19,16 @@ DEFAULT_MVS = Path(os.environ.get("MVS_ROOT", str(Path.home() / ".local/opt/MVS-
 
 def load_sdk(root):
     root = Path(root).expanduser().resolve()
-    sample = root / "Samples/64/Python/MvImport"
-    library = root / "lib/64"
-    if not sample.is_dir() or not (library / "libMvCameraControl.so").exists():
+    candidates = (
+        (root / "Samples/64/Python/MvImport", root / "lib/64"),
+        (root / "Samples/aarch64/Python/MvImport", root / "lib/aarch64"),
+    )
+    sample, library = next(
+        ((sample, library) for sample, library in candidates
+         if sample.is_dir() and (library / "libMvCameraControl.so").exists()),
+        (None, None),
+    )
+    if sample is None or library is None:
         raise RuntimeError(f"MVS SDK not found at {root}")
     os.environ["MVCAM_COMMON_RUNENV"] = str(root / "lib")
     os.environ["LD_LIBRARY_PATH"] = str(library) + ":" + os.environ.get("LD_LIBRARY_PATH", "")

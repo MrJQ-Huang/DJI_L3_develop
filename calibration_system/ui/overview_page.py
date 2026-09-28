@@ -1,14 +1,18 @@
 """Dense, real-status overview for the multi-sensor calibration workbench."""
 
-from PyQt5.QtCore import QTimer, Qt, pyqtSignal
-from PyQt5.QtGui import QFontMetrics
+import time
+
+from PyQt5.QtCore import QRect, QSize, QTimer, Qt, pyqtSignal
+from PyQt5.QtGui import QColor, QFontMetrics, QImage, QPainter
 from PyQt5.QtWidgets import (
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QPushButton,
     QSizePolicy,
+    QStyle,
     QVBoxLayout,
     QWidget,
 )
@@ -49,10 +53,47 @@ class _StateMark(QFrame):
         _repolish(self.dot)
 
 
+class _CameraPreview(QWidget):
+    """Letterboxed thumbnail that never changes the surrounding layout."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.image = QImage()
+        self.message = "未连接"
+        self.setMinimumHeight(100)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
+
+    def sizeHint(self):
+        return QSize(320, 130)
+
+    def set_image(self, image=None, message="未连接"):
+        image = image if image is not None else QImage()
+        if image.cacheKey() == self.image.cacheKey() and message == self.message:
+            return
+        self.image = image
+        self.message = message
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), QColor("#102B35"))
+        if self.image.isNull():
+            painter.setPen(QColor("#B9CDD2"))
+            painter.drawText(self.rect(), Qt.AlignCenter, self.message)
+            return
+        size = self.image.size().scaled(self.size(), Qt.KeepAspectRatio)
+        target = QRect((self.width() - size.width()) // 2,
+                       (self.height() - size.height()) // 2,
+                       size.width(), size.height())
+        painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        painter.drawImage(target, self.image)
+
+
 class _CameraSlot(QFrame):
     """One of six persistent camera positions in the overview matrix."""
 
     activated = pyqtSignal()
+    connection_requested = pyqtSignal(str)
 
     def __init__(self, index, parent=None):
         super().__init__(parent)
@@ -60,11 +101,11 @@ class _CameraSlot(QFrame):
         self.setProperty("sensor", "camera")
         self.setProperty("state", "neutral")
         self.setProperty("availability", "reserved")
-        # Keep all six reservations visible in the first viewport on compact
-        # workstations; the detail remains available without making each tile
-        # taller than the live canvas it accompanies.
-        self.setMinimumHeight(118)
+        self.setMinimumHeight(230)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self._state_key = None
+        self.serial = None
+        self._identity_text = ""
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 8, 10, 8)
@@ -76,6 +117,9 @@ class _CameraSlot(QFrame):
         self.index_label = QLabel(f"CAM {index:02d}")
         self.index_label.setObjectName("cameraSlotIndex")
         header.addWidget(self.index_label)
+        self.serial_label = QLabel()
+        self.serial_label.setObjectName("cameraSlotIndex")
+        header.addWidget(self.serial_label)
         header.addStretch(1)
         self.state = _StateMark(self)
         header.addWidget(self.state, 0, Qt.AlignTop)
@@ -89,7 +133,10 @@ class _CameraSlot(QFrame):
 
         self.value = QLabel("未连接")
         self.value.setObjectName("cameraSlotValue")
-        layout.addWidget(self.value)
+        self.value.hide()
+
+        self.preview = _CameraPreview(self)
+        layout.addWidget(self.preview, 1)
 
         self.detail = QLabel("预留槽位 · 暂无设备")
         self.detail.setObjectName("cameraSlotDetail")
@@ -98,7 +145,7 @@ class _CameraSlot(QFrame):
 
         self.identity = QLabel("等待真实设备枚举")
         self.identity.setObjectName("cameraSlotIdentity")
-        self.identity.setWordWrap(True)
+        self.identity.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.detail.setMaximumHeight(19)
         self.identity.setMaximumHeight(19)
         layout.addWidget(self.identity)
@@ -107,23 +154,50 @@ class _CameraSlot(QFrame):
         self.open_button.setObjectName("slotAction")
         self.open_button.setCursor(Qt.PointingHandCursor)
         self.open_button.clicked.connect(self.activated)
-        layout.addWidget(self.open_button, 0, Qt.AlignLeft)
+        actions = QHBoxLayout()
+        actions.setSpacing(6)
+        actions.addWidget(self.open_button)
+        self.connection_button = QPushButton("连接")
+        self.connection_button.setObjectName("slotAction")
+        self.connection_button.setCursor(Qt.PointingHandCursor)
+        self.connection_button.setMinimumWidth(58)
+        self.connection_button.setEnabled(False)
+        self.connection_button.clicked.connect(
+            lambda: self.connection_requested.emit(self.serial or ""))
+        actions.addWidget(self.connection_button)
+        actions.addStretch(1)
+        layout.addLayout(actions)
 
     def set_state(self, value, detail, state="neutral",
                   availability="reserved", identity=""):
+        key = (value, detail, state, availability, identity)
+        if key == self._state_key:
+            return
+        self._state_key = key
         self.value.setText(str(value))
         self.detail.setText(str(detail))
-        self.identity.setText(str(identity or "暂无设备信息"))
+        self._identity_text = str(identity or "暂无设备信息")
+        self.identity.setToolTip(self._identity_text)
+        self._elide_identity()
         self.setProperty("state", state)
         self.setProperty("availability", availability)
         self.state.set_state(value, state)
         _repolish(self)
+
+    def _elide_identity(self):
+        self.identity.setText(QFontMetrics(self.identity.font()).elidedText(
+            self._identity_text, Qt.ElideRight, max(0, self.identity.width())))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._elide_identity()
 
 
 class _CameraMatrix(QFrame):
     """Responsive 6-slot camera matrix with a compact aggregate readout."""
 
     activated = pyqtSignal()
+    connection_requested = pyqtSignal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -176,6 +250,7 @@ class _CameraMatrix(QFrame):
         for index in range(1, 7):
             slot = _CameraSlot(index, self.matrix_host)
             slot.activated.connect(self.activated)
+            slot.connection_requested.connect(self.connection_requested)
             self.slots.append(slot)
 
         self._columns = None
@@ -204,6 +279,11 @@ class _CameraMatrix(QFrame):
 
         for index, slot in enumerate(self.slots):
             self.grid.addWidget(slot, index // columns, index % columns)
+        # QScrollArea must see the new row count before assigning child geometry.
+        row_height = max(max(slot.minimumHeight(), slot.minimumSizeHint().height())
+                         for slot in self.slots)
+        self.matrix_host.setMinimumHeight(rows * row_height + (rows - 1) * 9)
+        self.setMinimumHeight(self.matrix_host.minimumHeight() + 72)
 
     def set_state(self, value, detail, state="neutral"):
         """Update only the aggregate readout; individual slots stay authoritative."""
@@ -320,15 +400,29 @@ class _ActivityBar(QFrame):
         self.workspace_state.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         state_group.addWidget(self.workspace_state)
         layout.addLayout(state_group, 0)
+        self.sensors_button = QPushButton("一键启用")
+        self.sensors_button.setObjectName("matrixAction")
+        self.sensors_button.setMinimumWidth(116)
+        self.sensors_button.setIcon(self.style().standardIcon(QStyle.SP_MediaPlay))
+        self.sensors_button.setToolTip("启用六路相机、AT128 和 ARS548")
+        state_group.addWidget(self.sensors_button, 0, Qt.AlignRight)
 
 
 class OverviewPage(QWidget):
     """Real-status overview with a responsive six-camera matrix."""
 
     page_requested = pyqtSignal(int)
+    camera_connection_requested = pyqtSignal(str)
+    sensors_toggle_requested = pyqtSignal()
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, camera_positions=None):
         super().__init__(parent)
+        self._device_owner = parent
+        self._slot_serials = [None] * 6
+        for serial, position in (camera_positions or {}).items():
+            if 1 <= position <= 6:
+                self._slot_serials[position - 1] = serial
+        self._frames = {}
         self.setObjectName("overviewPage")
         self.setStyleSheet(_OVERVIEW_STYLE)
         self._activity_message = "等待设备状态"
@@ -337,10 +431,12 @@ class OverviewPage(QWidget):
         self._camera_sensor_state = ("待连接", "等待设备状态", "neutral")
 
         layout = QVBoxLayout(self)
+        layout.setSizeConstraint(QLayout.SetMinimumSize)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
 
         self.header = _ActivityBar(self)
+        self.header.sensors_button.clicked.connect(self.sensors_toggle_requested)
         self.activity = self.header.activity
         self.workspace_state = self.header.workspace_state
         layout.addWidget(self.header, 0)
@@ -348,6 +444,7 @@ class OverviewPage(QWidget):
         self.camera_matrix = _CameraMatrix(self)
         self.camera_matrix.activated.connect(
             lambda: self.page_requested.emit(1))
+        self.camera_matrix.connection_requested.connect(self.camera_connection_requested)
         layout.addWidget(self.camera_matrix, 1)
 
         devices_host = QWidget(self)
@@ -418,11 +515,42 @@ class OverviewPage(QWidget):
         self._apply_device_layout()
         QTimer.singleShot(0, self._apply_camera_layout)
         QTimer.singleShot(0, self._refresh_camera_slots)
+        self._camera_refresh_timer = QTimer(self)
+        self._camera_refresh_timer.setInterval(200)
+        self._camera_refresh_timer.timeout.connect(self._refresh_camera_slots)
+        self._camera_refresh_timer.start()
 
     def _owner_window(self):
         """Return the existing main window that owns real device state."""
-        owner = self.window()
-        return owner if owner is not None else self.parent()
+        return self._device_owner if self._device_owner is not None else self.window()
+
+    def set_camera_frame(self, serial, frame):
+        """Share acquired BGR frames without opening another camera handle."""
+        if not serial or frame is None or serial not in self._connected_serials() or not self._assign_slot(serial):
+            return
+        now = time.monotonic()
+        previous = self._frames.get(serial)
+        if previous is not None and now - previous[1] < 0.1:
+            return
+        height, width = frame.shape[:2]
+        image = QImage(frame.data, width, height, frame.strides[0], QImage.Format_RGB888)
+        image = image.rgbSwapped().scaled(640, 400, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        self._frames[serial] = (image, now, width, height)
+        if self.isVisible():
+            self._refresh_camera_slots()
+
+    def clear_camera_frame(self, serial):
+        self._frames.pop(serial, None)
+        if self.isVisible():
+            self._refresh_camera_slots()
+
+    def _assign_slot(self, serial):
+        if serial in self._slot_serials:
+            return True
+        if None not in self._slot_serials:
+            return False
+        self._slot_serials[self._slot_serials.index(None)] = serial
+        return True
 
     @staticmethod
     def _entry_identity(entry):
@@ -454,6 +582,14 @@ class OverviewPage(QWidget):
                 getattr(owner, "secondary_selected", None))
             if serial:
                 serials.add(serial)
+        for serial, worker in getattr(owner, "preview_workers", {}).items():
+            if worker.active:
+                serials.add(serial)
+        calibration = getattr(owner, "cam_lidar_page", None)
+        if getattr(calibration, "camera", None) is not None:
+            serial = self._selected_serial(getattr(calibration, "camera_selected", None))
+            if serial:
+                serials.add(serial)
         return serials
 
     def _refresh_camera_slots(self):
@@ -461,32 +597,69 @@ class OverviewPage(QWidget):
         if not hasattr(self, "camera_matrix"):
             return
         owner = self._owner_window()
-        entries = []
-        seen = set()
-        for entry in (getattr(owner, "cameras", None) or []):
+        entries = {}
+        calibration = getattr(owner, "cam_lidar_page", None)
+        selections = [getattr(owner, "selected", None),
+                      getattr(owner, "secondary_selected", None),
+                      getattr(calibration, "camera_selected", None)]
+        selections.extend(worker.selected for worker in
+                          getattr(owner, "preview_workers", {}).values())
+        for entry in list(getattr(owner, "cameras", None) or []) + selections:
             serial = str(entry.get("serial") or "").strip() if isinstance(entry, dict) else ""
-            identity = serial or self._entry_identity(entry)
-            if identity in seen:
+            if not serial:
                 continue
-            seen.add(identity)
-            entries.append(entry)
+            entries[serial] = entry
+        for serial in sorted(entries):
+            self._assign_slot(serial)
 
         connected = self._connected_serials()
+        pending = getattr(owner, "preview_workers", {})
+        stopping = getattr(owner, "_stopping_preview_workers", {})
         sdk_loaded = getattr(owner, "sdk", None) is not None
+        if hasattr(owner, "refresh_sensor_toggle"):
+            owner.refresh_sensor_toggle()
+        now = time.monotonic()
+        for serial in list(self._frames):
+            if serial not in connected:
+                del self._frames[serial]
         for index, slot in enumerate(self.camera_matrix.slots):
-            if index < len(entries):
-                entry = entries[index]
-                serial = str(entry.get("serial") or "").strip() if isinstance(entry, dict) else ""
+            serial = self._slot_serials[index]
+            slot.serial = serial
+            slot.serial_label.setText(serial or "")
+            is_connected = serial in connected
+            has_capacity = (len(owner.connected_camera_serials()) < 6 if
+                            hasattr(owner, "connected_camera_serials") else
+                            (getattr(owner, "camera", None) is None or
+                             getattr(owner, "secondary_camera", None) is None))
+            transitioning = serial in stopping or (serial in pending and not is_connected)
+            slot.connection_button.setText(
+                "断开中" if serial in stopping else
+                "连接中" if serial in pending and not is_connected else
+                "断开" if is_connected else "连接")
+            slot.connection_button.setEnabled(
+                bool(serial in entries and not transitioning and
+                     (is_connected or (sdk_loaded and has_capacity))))
+            slot.connection_button.setToolTip(
+                f"断开 {serial}" if is_connected else
+                (f"连接 {serial}" if serial in entries and has_capacity else
+                 "六路相机已连接" if serial in entries else "未检测到相机"))
+            if serial in entries:
+                entry = entries[serial]
                 identity = self._entry_identity(entry)
                 if serial and serial in connected:
+                    cached = self._frames.get(serial)
+                    live = cached is not None and now - cached[1] < 2.0
+                    slot.preview.set_image(cached[0] if live else None,
+                                           "等待画面" if cached is None else "画面中断")
                     slot.set_state(
-                        "在线",
-                        "采集链路已打开 · 实时取帧",
-                        "online",
+                        "采集中" if live else "等待画面",
+                        f"{cached[2]} × {cached[3]} · 实时画面" if live else "已连接 · 等待有效帧",
+                        "online" if live else "warning",
                         "connected",
                         identity,
                     )
                 else:
+                    slot.preview.set_image(message="待连接")
                     slot.set_state(
                         "待连接",
                         "设备已枚举 · 等待打开",
@@ -496,6 +669,7 @@ class OverviewPage(QWidget):
                     )
                 continue
 
+            slot.preview.set_image()
             if not entries and index == 0:
                 if sdk_loaded:
                     slot.set_state(
@@ -523,11 +697,7 @@ class OverviewPage(QWidget):
                 "等待真实设备接入",
             )
 
-        visible_connected = sum(
-            1 for entry in entries[:len(self.camera_matrix.slots)]
-            if isinstance(entry, dict)
-            and str(entry.get("serial") or "").strip() in connected
-        )
+        visible_connected = sum(serial in connected for serial in self._slot_serials)
         self.camera_matrix.set_summary(visible_connected)
 
     def _apply_camera_layout(self):
@@ -702,7 +872,7 @@ QLabel#cameraSlotIndex {
     color: #5C8294;
     font-size: 11px;
     font-weight: 800;
-    letter-spacing: 1px;
+    letter-spacing: 0;
 }
 QLabel#cameraSlotTitle {
     color: #285A70;
@@ -776,6 +946,11 @@ QPushButton#sensorAction:hover {
 QPushButton#matrixAction:pressed, QPushButton#slotAction:pressed,
 QPushButton#sensorAction:pressed {
     background: #BDE7F5;
+}
+QPushButton#slotAction:disabled {
+    background: #EDF1F3;
+    color: #89979D;
+    border-color: #CED9DE;
 }
 QFrame#sensorCard {
     background: #F7FCFE;

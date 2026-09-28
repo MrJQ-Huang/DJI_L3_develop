@@ -51,6 +51,13 @@ bash ~/lidar_radar_drive_ubuntu22.04/scripts/start.sh at128p
 export AT128P_START_SCRIPT=/实际路径/lidar_radar_drive_ubuntu22.04/scripts/start.sh
 ```
 
+若本机没有上述旧驱动目录，采集工具自动使用同目录的 `start_local_lidar.sh`，
+启动本项目已构建的 `drivers/hesai_at128`，并发布 `/at128p/lidar_points`。
+可通过 `AT128P_DEVICE_IP`、`AT128P_HOST_IP`、`AT128P_UDP_PORT`、
+`AT128P_SOURCE_PORT` 和 `AT128P_CORRECTION_FILE` 配置地址、端口和设备专属校正文件。
+必须先取得当前设备的校正文件；官方 SDK 的示例文件不能替代设备校正。
+采集与主 GUI 共用同一 UDP 端口锁，切换入口前应停止另一入口的激光雷达采集。
+
 ## 上位机操作
 
 双击桌面 `cam1_AT128P一键采集.sh`，或运行：

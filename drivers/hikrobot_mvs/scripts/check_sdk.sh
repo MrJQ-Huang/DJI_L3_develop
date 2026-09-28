@@ -14,14 +14,20 @@ else
   sdk="$HOME/.local/opt/MVS-5.0.1"
 fi
 
-required=(
-  "lib/64/libMvCameraControl.so"
-  "Samples/64/Python/MvImport/MvCameraControl_class.py"
-  "bin/MVS"
-  "bin/Ip_Configurator"
-)
+if [[ -f "$sdk/lib/64/libMvCameraControl.so" ]] && \
+   [[ -f "$sdk/Samples/64/Python/MvImport/MvCameraControl_class.py" ]]; then
+  library_dir="$sdk/lib/64"
+  python_dir="$sdk/Samples/64/Python/MvImport"
+elif [[ -f "$sdk/lib/aarch64/libMvCameraControl.so" ]] && \
+     [[ -f "$sdk/Samples/aarch64/Python/MvImport/MvCameraControl_class.py" ]]; then
+  library_dir="$sdk/lib/aarch64"
+  python_dir="$sdk/Samples/aarch64/Python/MvImport"
+else
+  echo "Missing MVS SDK library or Python API under: $sdk" >&2
+  exit 1
+fi
 
-for item in "${required[@]}"; do
+for item in "bin/MVS" "bin/Ip_Configurator"; do
   if [[ ! -e "$sdk/$item" ]]; then
     echo "Missing MVS component: $sdk/$item" >&2
     exit 1
@@ -29,4 +35,6 @@ for item in "${required[@]}"; do
 done
 
 echo "MVS SDK is ready: $(realpath "$sdk")"
+echo "MVS library directory: $library_dir"
+echo "MVS Python API directory: $python_dir"
 echo "Run './run.sh probe' to enumerate the cameras."

@@ -32,9 +32,23 @@ drivers/hikrobot_mvs/MVS/
 
 It must contain at least:
 
+For x86_64 SDKs:
+
 ```text
 MVS/lib/64/libMvCameraControl.so
 MVS/Samples/64/Python/MvImport/MvCameraControl_class.py
+```
+
+For ARM64/aarch64 SDKs:
+
+```text
+MVS/lib/aarch64/libMvCameraControl.so
+MVS/Samples/aarch64/Python/MvImport/MvCameraControl_class.py
+```
+
+Both layouts must also contain:
+
+```text
 MVS/bin/MVS
 MVS/bin/Ip_Configurator
 ```

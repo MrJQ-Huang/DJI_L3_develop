@@ -21,9 +21,9 @@ jobs:
           python-version: "3.10"
       - name: Install test dependencies
         run: |
-          python -m pip install --upgrade pip numpy
+          python -m pip install --upgrade pip numpy PyQt5
           sudo apt-get update
-          sudo apt-get install -y python3-numpy python3-opencv
+          sudo apt-get install -y python3-numpy python3-opencv python3-pyqt5
       - name: Compile Python modules
         run: |
           python -m compileall -q calibration_system
@@ -48,7 +48,13 @@ jobs:
           test -f tools/cam1_at128p/fast_calib_offline/generated/manifest.json
           test -f data/lidar/cam1_at128p_FASTCalib_session02/extrinsics.json
       - name: Run unit tests
-        run: python -m unittest discover -s tests -v
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: /usr/bin/python3 -m unittest discover -s tests -v
+      - name: Run overview GUI tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: /usr/bin/python3 -m unittest discover -s tests/gui -v
       - name: Check command entry points
         run: |
           ./run.sh calibrate --help

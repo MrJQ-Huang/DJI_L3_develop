@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -78,8 +79,9 @@ int main(int argc, char** argv) {
   char* ros_argv[] = {ros_program, nullptr};
   rclcpp::init(1, ros_argv);
   auto node = std::make_shared<rclcpp::Node>("air_ground_at128");
+  const char* topic = std::getenv("AT128_POINTCLOUD_TOPIC");
   auto publisher = node->create_publisher<sensor_msgs::msg::PointCloud2>(
-      "/hesai/points", rclcpp::SensorDataQoS().keep_last(2));
+      topic && *topic ? topic : "/hesai/points", rclcpp::SensorDataQoS().keep_last(2));
   DriverParam param;
   param.input_param.source_type = hesai::lidar::DATA_FROM_LIDAR;
   param.input_param.device_ip_address = argv[1];

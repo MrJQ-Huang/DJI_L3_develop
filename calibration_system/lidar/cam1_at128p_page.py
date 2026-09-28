@@ -74,6 +74,7 @@ class Cam1At128pCalibPage(QWidget):
 
     status = pyqtSignal(str)
     active_changed = pyqtSignal(bool)
+    camera_frame = pyqtSignal(str, object)
 
     _STYLE = """
     QWidget#camLidarPage {
@@ -919,6 +920,7 @@ class Cam1At128pCalibPage(QWidget):
                 "cam1 丢包", f"cam1 在线 · 丢包 {info.get('lost_packets')}")
             return
         self.display_frame(self.camera_preview, frame)
+        self.camera_frame.emit(self.camera_selected["serial"], frame)
         self._set_camera_status(
             "cam1 在线", f"cam1 在线 · frame {info.get('frame_number', '-')}")
 
