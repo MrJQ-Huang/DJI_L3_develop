@@ -6,6 +6,8 @@ from PyQt5.QtCore import QPointF, QRectF, Qt
 from PyQt5.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
 from PyQt5.QtWidgets import QSizePolicy, QWidget
 
+from calibration_system.core.theme import COLORS
+
 
 class PointCloudView(QWidget):
     """Interactive projected point-cloud canvas with truthful empty states."""
@@ -38,8 +40,13 @@ class PointCloudView(QWidget):
 
     def set_stream_state(self, state):
         state = str(state or "offline")
-        self._stream_state = state if state in ("online", "stale") else "offline"
+        self._stream_state = state if state in ("online", "waiting", "stale", "error") else "offline"
         self.update()
+
+    @property
+    def stream_state(self):
+        """Presentation state, independent of whether a worker process exists."""
+        return self._stream_state
 
     def reset_view(self):
         self.yaw = 0.8
@@ -134,7 +141,7 @@ class PointCloudView(QWidget):
             return
         finite_intensity = np.isfinite(visible_intensity)
         if not finite_intensity.any():
-            painter.setPen(QPen(QColor("#7FE5FF"), 2))
+            painter.setPen(QPen(QColor(COLORS["primary"]), 2))
             painter.drawPoints(QPolygonF([
                 QPointF(*point) for point in visible_pixels]))
             return
@@ -149,6 +156,13 @@ class PointCloudView(QWidget):
             normalized = np.clip(
                 (values - low) / (high - low), 0.0, 1.0)
         buckets = np.minimum((normalized * 31).astype(int), 31)
+        # Keep the original intensity hues visible on a light canvas without
+        # changing their encoding: a half-pixel neutral rim surrounds each dot.
+        outline = QPen(QColor(COLORS["canvas_text"]), 3)
+        outline.setCapStyle(Qt.RoundCap)
+        painter.setPen(outline)
+        painter.drawPoints(QPolygonF([
+            QPointF(*point) for point in visible_pixels]))
         for bucket in range(32):
             selected = buckets == bucket
             if not selected.any():
@@ -160,40 +174,40 @@ class PointCloudView(QWidget):
                 QPointF(*point) for point in visible_pixels[selected]]))
 
     def _draw_panel_label(self, painter, rect, title, detail):
-        painter.setPen(QColor("#87AAB9"))
+        painter.setPen(QColor(COLORS["canvas_title"]))
         font = QFont(self.font())
         font.setPointSize(9)
         font.setBold(True)
         painter.setFont(font)
-        painter.drawText(rect, Qt.AlignLeft | Qt.AlignTop, title)
+        painter.drawText(
+            rect, Qt.AlignLeft | Qt.AlignTop,
+            painter.fontMetrics().elidedText(title, Qt.ElideRight, int(rect.width())))
         detail_rect = QRectF(
             rect.left(), rect.top() + 17, rect.width(), rect.height() - 17)
         font.setPointSize(8)
         font.setBold(False)
         painter.setFont(font)
-        painter.setPen(QColor("#5B7D8D"))
-        painter.drawText(detail_rect, Qt.AlignLeft | Qt.AlignTop, detail)
+        painter.setPen(QColor(COLORS["canvas_text"]))
+        painter.drawText(
+            detail_rect, Qt.AlignLeft | Qt.AlignTop,
+            painter.fontMetrics().elidedText(detail, Qt.ElideRight, int(rect.width())))
 
-    def _draw_empty_state(self, painter):
-        center = QPointF(self.width() * 0.5, self.height() * 0.5)
-        painter.setPen(QPen(QColor("#2C596B"), 1))
-        painter.drawEllipse(center, 32, 32)
-        painter.drawEllipse(center, 12, 12)
-        painter.drawLine(
-            QPointF(center.x() - 48, center.y()),
-            QPointF(center.x() + 48, center.y()))
-        painter.drawLine(
-            QPointF(center.x(), center.y() - 48),
-            QPointF(center.x(), center.y() + 48))
+    def empty_state_text(self):
+        if self._stream_state == "online":
+            return "当前帧无有效点", "数据流正常；当前帧没有可显示的点坐标"
+        if self._stream_state == "waiting":
+            return "正在等待点云", "采集已启动；等待首帧数据到达"
+        if self._stream_state == "error":
+            return "点云暂不可用", "请查看设备状态和运行日志中的具体原因"
         if self._source_label == "RADAR":
             title = (
                 "毫米波点云数据已中断"
                 if self._stream_state == "stale"
-                else "当前驱动未提供点云数据")
+                else "等待毫米波点云")
             detail = (
                 "未收到 /detection_points；请检查 Nebula 驱动和 ROS 2 链路"
                 if self._stream_state == "stale"
-                else "ARS548 驱动在线但尚未发布真实 PointCloud2")
+                else "未收到 /detection_points，请检查驱动与 ROS 2 数据链路")
         else:
             title = (
                 "数据流已中断"
@@ -203,35 +217,77 @@ class PointCloudView(QWidget):
             detail = (
                 "未收到实时帧，请检查设备供电、网线、UDP 端口和源端口过滤"
                 if self._stream_state == "stale"
-                else "启动采集后，这里显示受限实时预览")
-        title_rect = QRectF(
-            center.x() - 220, center.y() + 52, 440, 28)
-        painter.setPen(QColor("#B8D5DF"))
+                else ("启动回放后，这里显示录制点云预览"
+                      if self._source_label == "PLAYBACK"
+                      else "启动采集后，这里显示受限实时预览"))
+        return title, detail
+
+    def _draw_empty_state(self, painter):
+        title, detail = self.empty_state_text()
+
+        # Keep the message above the default origin marker, not below the
+        # midpoint: small paired-camera canvases can be only 195 px high.
+        width = max(0, self.width() - 28)
+        title_top = max(54.0, self.height() * 0.31)
+        title_top = min(title_top, max(54.0, self.height() - 94.0))
+        title_rect = QRectF(14, title_top, width, 26)
+        detail_rect = QRectF(14, title_top + 28, width, 20)
+        axis_pixels = self.project(np.asarray(
+            [[0, 0, 0], [2, 0, 0], [0, 2, 0], [0, 0, 2]]))
+        axis_bounds = QRectF(
+            float(axis_pixels[:, 0].min()) - 4,
+            float(axis_pixels[:, 1].min()) - 14,
+            float(np.ptp(axis_pixels[:, 0])) + 28,
+            float(np.ptp(axis_pixels[:, 1])) + 32)
+        for candidate in (title_top, 54.0, self.height() - 94.0):
+            block = QRectF(14, candidate, width, 48)
+            if candidate >= 54 and not block.intersects(axis_bounds):
+                title_rect.moveTop(candidate)
+                detail_rect.moveTop(candidate + 28)
+                break
+
+        # Decorative rings are optional; text and coordinates take priority.
+        if title_rect.top() >= 134 and self.width() >= 360:
+            center = QPointF(self.width() * 0.5, title_rect.top() - 38)
+            emblem = QRectF(center.x() - 28, center.y() - 28, 56, 56)
+            if not emblem.intersects(axis_bounds):
+                painter.setPen(QPen(QColor(COLORS["plot_grid_major"]), 1))
+                painter.drawEllipse(center, 20, 20)
+                painter.drawEllipse(center, 8, 8)
+                painter.drawLine(
+                    QPointF(center.x() - 28, center.y()),
+                    QPointF(center.x() + 28, center.y()))
+                painter.drawLine(
+                    QPointF(center.x(), center.y() - 28),
+                    QPointF(center.x(), center.y() + 28))
+        painter.setPen(QColor(COLORS["canvas_title"]))
         font = QFont(self.font())
         font.setPointSize(12)
         font.setBold(True)
         painter.setFont(font)
-        painter.drawText(title_rect, Qt.AlignCenter, title)
-        detail_rect = QRectF(
-            center.x() - 280, center.y() + 82, 560, 24)
-        painter.setPen(QColor("#6F96A5"))
+        painter.drawText(
+            title_rect, Qt.AlignCenter,
+            painter.fontMetrics().elidedText(title, Qt.ElideRight, width))
+        painter.setPen(QColor(COLORS["canvas_text"]))
         font.setPointSize(9)
         font.setBold(False)
         painter.setFont(font)
-        painter.drawText(detail_rect, Qt.AlignCenter, detail)
+        painter.drawText(
+            detail_rect, Qt.AlignCenter,
+            painter.fontMetrics().elidedText(detail, Qt.ElideRight, width))
 
     def paintEvent(self, _event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        painter.fillRect(self.rect(), QColor("#07151E"))
+        painter.fillRect(self.rect(), QColor(COLORS["canvas"]))
 
         bounds = self.rect().adjusted(1, 1, -2, -2)
-        painter.setPen(QPen(QColor("#234653"), 1))
+        painter.setPen(QPen(QColor(COLORS["plot_outline"]), 1))
         painter.drawRect(bounds)
 
         # A restrained technical grid keeps the plot readable without adding
         # data that was not present in the incoming frame.
-        painter.setPen(QPen(QColor("#12303B"), 1))
+        painter.setPen(QPen(QColor(COLORS["plot_grid"]), 1))
         grid_extent = max(20.0, self.span * 1.1)
         step = self._grid_step()
         grid_values = np.arange(
@@ -247,7 +303,7 @@ class PointCloudView(QWidget):
                     QPointF(*pixels[0]), QPointF(*pixels[1]))
 
         major_step = step * 5
-        painter.setPen(QPen(QColor("#1B4350"), 1))
+        painter.setPen(QPen(QColor(COLORS["plot_grid_major"]), 1))
         for value in np.arange(
                 -grid_extent, grid_extent + major_step * 0.5, major_step):
             pixels = self.project(np.asarray(
@@ -258,7 +314,7 @@ class PointCloudView(QWidget):
             painter.drawLine(QPointF(*pixels[0]), QPointF(*pixels[1]))
             painter.drawLine(QPointF(*pixels[2]), QPointF(*pixels[3]))
 
-        painter.setPen(QPen(QColor("#3C7B8C"), 1))
+        painter.setPen(QPen(QColor(COLORS["plot_grid_major"]), 1))
         axis_pixels = self.project(np.asarray(
             [[-grid_extent, 0, 0], [grid_extent, 0, 0],
              [0, -grid_extent, 0], [0, grid_extent, 0]]))
@@ -277,9 +333,9 @@ class PointCloudView(QWidget):
 
         origin = self.project(np.zeros((1, 3)))[0]
         for label, vector, color in (
-                ("X", [2, 0, 0], "#FF6871"),
-                ("Y", [0, 2, 0], "#54D89B"),
-                ("Z", [0, 0, 2], "#6F9DFF")):
+                ("X", [2, 0, 0], COLORS["axis_x"]),
+                ("Y", [0, 2, 0], COLORS["axis_y"]),
+                ("Z", [0, 0, 2], COLORS["axis_z"])):
             tip = self.project(np.asarray([vector]))[0]
             painter.setPen(QPen(QColor(color), 2))
             painter.drawLine(QPointF(*origin), QPointF(*tip))
@@ -288,20 +344,23 @@ class PointCloudView(QWidget):
 
         self._draw_panel_label(
             painter,
-            QRectF(14, 13, 250, 38),
+            QRectF(14, 13, max(0, self.width() - (288 if self.width() >= 620 else 28)), 38),
             f"{self._source_label} POINT CLOUD / PROJECTED VIEW",
             f"{self._last_point_count:,} preview points · grid {step:g} m")
-        painter.setPen(QColor("#6F96A5"))
-        painter.drawText(
-            QRectF(self.width() - 260, 14, 246, 20),
-            Qt.AlignRight | Qt.AlignTop,
-            "LMB rotate  ·  RMB pan  ·  WHEEL zoom")
+        painter.setPen(QColor(COLORS["canvas_text"]))
+        if self.width() >= 620:
+            painter.drawText(
+                QRectF(self.width() - 260, 14, 246, 20),
+                Qt.AlignRight | Qt.AlignTop,
+                "LMB rotate  ·  RMB pan  ·  WHEEL zoom")
 
-        painter.setPen(QColor("#6F96A5"))
+        painter.setPen(QColor(COLORS["canvas_text"]))
         painter.drawText(
-            QRectF(14, self.height() - 27, 300, 16),
+            QRectF(14, self.height() - 27, max(0, self.width() - 28), 16),
             Qt.AlignLeft | Qt.AlignBottom,
-            f"ORIGIN 0,0,0  ·  FRAME {self._frame_id}")
+            painter.fontMetrics().elidedText(
+                f"ORIGIN 0,0,0  ·  FRAME {self._frame_id}", Qt.ElideRight,
+                max(0, self.width() - 28)))
 
     def mousePressEvent(self, event):
         self.last_mouse = event.pos()

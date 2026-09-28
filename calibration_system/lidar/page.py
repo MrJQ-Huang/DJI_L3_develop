@@ -4,7 +4,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from PyQt5.QtCore import QProcess, Qt
+from PyQt5.QtCore import QProcess, Qt, pyqtSignal
 from PyQt5.QtWidgets import (
     QCheckBox,
     QDoubleSpinBox,
@@ -16,9 +16,11 @@ from PyQt5.QtWidgets import (
     QLineEdit,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QSpinBox,
     QSplitter,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -26,6 +28,7 @@ from PyQt5.QtWidgets import (
 from .controller import DRIVER_ROOT, LidarController
 from .rosbag_controller import RosbagController
 from .view import PointCloudView
+from .presentation import lidar_status_presentation
 from calibration_system.ui.components import (
     Panel,
     SectionHeader,
@@ -41,175 +44,11 @@ _POINT_TOPIC = "/hesai/points"
 class LidarPage(QWidget):
     """A compact operator surface around the existing LiDAR controller."""
 
-    _LOCAL_STYLE = """
-    QWidget#lidarPage {
-        background: #EAF5F8;
-    }
-    QWidget#lidarPage QLabel#mutedText {
-        color: #557687;
-        font-size: 11px;
-    }
-    QWidget#lidarPage QLabel#panelTitle {
-        color: #163B50;
-        font-size: 14px;
-        font-weight: 800;
-    }
-    QFrame#lidarConfigPanel, QFrame#lidarTelemetryPanel,
-    QFrame#lidarViewPanel, QFrame#lidarSummaryPanel,
-    QFrame#lidarRosbagPanel {
-        background: #F5FBFE;
-        border: 1px solid #B8D8E5;
-        border-radius: 7px;
-    }
-    QFrame#lidarConfigPanel {
-        background: #EAF7FC;
-    }
-    QFrame#lidarTelemetryPanel {
-        background: #F0F8FB;
-    }
-    QLabel#lidarEyebrow {
-        color: #17759B;
-        font-size: 10px;
-        font-weight: 800;
-        letter-spacing: 1px;
-    }
-    QLabel#lidarConfigTitle {
-        color: #163B50;
-        font-size: 16px;
-        font-weight: 800;
-    }
-    QLabel#lidarConfigHint, QLabel#lidarMetaLabel,
-    QLabel#lidarTelemetryHint {
-        color: #557687;
-        font-size: 11px;
-    }
-    QLabel#lidarRosbagStatus {
-        color: #1B4A60;
-        font-size: 12px;
-        font-weight: 700;
-    }
-    QLabel#lidarFieldLabel {
-        color: #456B7D;
-        font-size: 11px;
-        font-weight: 700;
-    }
-    QLabel#lidarState {
-        color: #185D78;
-        font-size: 15px;
-        font-weight: 800;
-    }
-    QLabel#lidarState[state="online"] {
-        color: #18835E;
-    }
-    QLabel#lidarState[state="stale"] {
-        color: #AD6D10;
-    }
-    QLabel#lidarState[state="offline"] {
-        color: #A3424E;
-    }
-    QLabel#lidarStatusDot {
-        background: #9CAEB7;
-        border-radius: 5px;
-    }
-    QLabel#lidarStatusDot[state="online"] {
-        background: #20B982;
-    }
-    QLabel#lidarStatusDot[state="stale"] {
-        background: #E4A32B;
-    }
-    QLabel#lidarStatusDot[state="offline"] {
-        background: #D15A66;
-    }
-    QLabel#lidarMetricLabel {
-        color: #668695;
-        font-size: 10px;
-        font-weight: 800;
-        letter-spacing: 0.5px;
-    }
-    QLabel#lidarMetricValue {
-        color: #163B50;
-        font-size: 18px;
-        font-weight: 800;
-    }
-    QLabel#lidarMetricValue[muted="true"] {
-        color: #7C929D;
-        font-size: 15px;
-    }
-    QFrame#lidarMetricCell {
-        background: #FFFFFF;
-        border: 1px solid #C8E1EB;
-        border-radius: 5px;
-    }
-    QFrame#lidarInfoRow {
-        background: transparent;
-        border-bottom: 1px solid #D8E9EF;
-    }
-    QLabel#lidarInfoKey {
-        color: #668695;
-        font-size: 11px;
-    }
-    QLabel#lidarInfoValue {
-        color: #1B4A60;
-        font-size: 12px;
-        font-weight: 700;
-    }
-    QLabel#lidarInfoValue[state="good"] {
-        color: #16835E;
-    }
-    QLabel#lidarInfoValue[state="warning"] {
-        color: #AD6D10;
-    }
-    QLabel#lidarInfoValue[state="bad"] {
-        color: #A3424E;
-    }
-    QLineEdit, QSpinBox, QDoubleSpinBox {
-        min-height: 25px;
-        padding: 2px 7px;
-        color: #1B4A60;
-        background: #FFFFFF;
-        border: 1px solid #AFCFDB;
-        border-radius: 4px;
-    }
-    QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus {
-        border-color: #2F9ED0;
-    }
-    QPushButton#lidarChooseButton, QPushButton#lidarSecondaryButton {
-        min-height: 25px;
-        padding: 4px 9px;
-        color: #1B5D78;
-        background: #FFFFFF;
-        border: 1px solid #AFCFDB;
-        border-radius: 4px;
-    }
-    QPushButton#lidarChooseButton:hover, QPushButton#lidarSecondaryButton:hover {
-        background: #E7F5FB;
-        border-color: #2F9ED0;
-    }
-    QPushButton#lidarPrimaryButton {
-        min-height: 27px;
-        padding: 4px 13px;
-        color: #FFFFFF;
-        background: #177EAA;
-        border: 1px solid #126B91;
-        border-radius: 4px;
-        font-weight: 800;
-    }
-    QPushButton#lidarPrimaryButton:hover {
-        background: #1D94C4;
-    }
-    QPushButton#lidarPrimaryButton:disabled,
-    QPushButton#lidarSecondaryButton:disabled,
-    QPushButton#lidarChooseButton:disabled {
-        color: #94AAB4;
-        background: #E8F0F3;
-        border-color: #C8D9E0;
-    }
-    """
+    presentation_changed = pyqtSignal()
 
     def __init__(self, parent=None, log_bus=None):
         super().__init__(parent)
         self.setObjectName("lidarPage")
-        self.setStyleSheet(self._LOCAL_STYLE)
         self.controller = LidarController(self)
         self.rosbag = RosbagController(
             self, setup_script="/opt/ros/humble/setup.bash")
@@ -219,6 +58,8 @@ class LidarPage(QWidget):
         self._active = False
         self._playback_active = False
         self._last_frame = {}
+        self._compact_layout = None
+        self._inspector_override = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -235,24 +76,22 @@ class LidarPage(QWidget):
         heading = QVBoxLayout()
         heading.setContentsMargins(0, 0, 0, 0)
         heading.setSpacing(1)
-        eyebrow = QLabel("LIDAR LINK / AT128P")
-        eyebrow.setObjectName("lidarEyebrow")
-        heading.addWidget(eyebrow)
         title = QLabel("设备与网络")
         title.setObjectName("lidarConfigTitle")
         heading.addWidget(title)
-        hint = QLabel("保留现有 UDP 监听与角度校正配置，采集状态在右侧实时更新")
+        hint = QLabel("启动前确认网口地址和此设备的角度校正文件。")
         hint.setObjectName("lidarConfigHint")
+        hint.setWordWrap(True)
         heading.addWidget(hint)
         header.addLayout(heading, 1)
         self.state_dot = QLabel()
         self.state_dot.setObjectName("lidarStatusDot")
         self.state_dot.setFixedSize(10, 10)
-        header.addWidget(self.state_dot, 0, Qt.AlignVCenter)
-        self.state = QLabel("激光雷达未启动")
+        self.state = QLabel("未启动")
         self.state.setObjectName("lidarState")
         self.state.setProperty("state", "offline")
-        header.addWidget(self.state, 0, Qt.AlignVCenter)
+        self.state.setWordWrap(True)
+        self.state.setMinimumWidth(0)
         settings_layout.addLayout(header)
 
         self.device_ip = QLineEdit("192.168.1.202")
@@ -298,8 +137,8 @@ class LidarPage(QWidget):
         actions = QHBoxLayout()
         actions.setContentsMargins(0, 0, 0, 0)
         actions.setSpacing(7)
-        self.start_button = QPushButton("启动激光雷达")
-        self.start_button.setObjectName("lidarPrimaryButton")
+        self.start_button = QPushButton("启动采集")
+        self.start_button.setObjectName("primaryButton")
         self.stop_button = QPushButton("停止采集")
         self.stop_button.setObjectName("lidarSecondaryButton")
         self.stop_button.setEnabled(False)
@@ -309,20 +148,31 @@ class LidarPage(QWidget):
         actions.addWidget(self.stop_button)
         actions.addWidget(self.reset_button)
         actions.addStretch(1)
+        self.inspector_toggle = QPushButton("参数与数据")
+        self.inspector_toggle.setObjectName("inspectorToggle")
+        self.inspector_toggle.setCheckable(True)
+        self.inspector_toggle.setChecked(True)
+        self.inspector_toggle.setToolTip("展开或收起监测、设备配置与录制回放面板")
+        actions.addWidget(self.inspector_toggle)
         self.config_file_hint = QLabel()
         self.config_file_hint.setObjectName("lidarConfigHint")
-        actions.addWidget(self.config_file_hint)
-        settings_layout.addLayout(actions)
-        layout.addWidget(settings_panel)
+        self.config_file_hint.setWordWrap(True)
+        settings_layout.addWidget(self.config_file_hint)
+        settings_layout.addStretch(1)
+        toolbar_panel = Panel(self, "workbenchToolbar")
+        toolbar_layout = QVBoxLayout(toolbar_panel)
+        toolbar_layout.setContentsMargins(12, 8, 12, 8)
+        toolbar_layout.addLayout(actions)
+        layout.addWidget(toolbar_panel)
 
         workspace = QSplitter(Qt.Horizontal, self)
         workspace.setObjectName("lidarWorkspace")
         workspace.setChildrenCollapsible(False)
         workspace.setHandleWidth(7)
-        workspace.setMinimumHeight(360)
         self.workspace = workspace
 
         view_panel = Panel(self, "lidarViewPanel")
+        self.view_panel = view_panel
         view_panel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         view_layout = QVBoxLayout(view_panel)
         view_layout.setContentsMargins(11, 10, 11, 11)
@@ -335,15 +185,18 @@ class LidarPage(QWidget):
         view_header.addStretch(1)
         self.stats = QLabel("等待点云数据")
         self.stats.setObjectName("lidarTelemetryHint")
+        self.stats.setWordWrap(True)
+        self.stats.setMinimumWidth(0)
         view_header.addWidget(self.stats)
         view_layout.addLayout(view_header)
         self.view = PointCloudView()
         self.view.setObjectName("pointCloudView")
+        self.view.setMinimumSize(160, 220)
         self.view.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         view_layout.addWidget(self.view, 1)
         footer = QLabel(
-            "预览最多 12,000 点 / 5 Hz；点云颜色按强度显示。"
-            "完整有效点云仍发布到 /hesai/points。")
+            "拖动旋转 · 滚轮缩放 · 重置视角回到原点\n"
+            "强度着色；预览上限 12,000 点 / 5 Hz，完整点云发布到 /hesai/points。")
         footer.setObjectName("lidarTelemetryHint")
         footer.setWordWrap(True)
         view_layout.addWidget(footer)
@@ -351,15 +204,27 @@ class LidarPage(QWidget):
 
         telemetry_panel = Panel(self, "lidarTelemetryPanel")
         self.telemetry_panel = telemetry_panel
-        telemetry_panel.setMinimumWidth(245)
-        telemetry_panel.setMinimumHeight(360)
-        telemetry_panel.setMaximumWidth(360)
         telemetry_panel.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
         telemetry_layout = QVBoxLayout(telemetry_panel)
         telemetry_layout.setContentsMargins(11, 10, 11, 10)
         telemetry_layout.setSpacing(8)
         telemetry_layout.addWidget(
-            SectionHeader("实时遥测", "只显示采集桥接层已经提供或页面已真实配置的字段"))
+            SectionHeader("实时遥测", "设备未启动时不展示模拟数据"))
+        # Keep the canvas toolbar for actions. Device status is already present
+        # in the application header; detailed messages belong in this inspector.
+        self.connection_row = QFrame()
+        self.connection_row.setObjectName("lidarInfoRow")
+        connection_layout = QHBoxLayout(self.connection_row)
+        connection_layout.setContentsMargins(2, 5, 2, 5)
+        connection_layout.setSpacing(8)
+        connection_label = QLabel("采集状态")
+        connection_label.setObjectName("lidarInfoKey")
+        connection_layout.addWidget(connection_label)
+        connection_layout.addWidget(self.state_dot)
+        self.state.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.state.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        connection_layout.addWidget(self.state, 1)
+        telemetry_layout.addWidget(self.connection_row)
 
         metrics = QGridLayout()
         metrics.setContentsMargins(0, 0, 0, 0)
@@ -415,10 +280,6 @@ class LidarPage(QWidget):
         self.correction_path.setTextInteractionFlags(Qt.TextSelectableByMouse)
         telemetry_layout.addWidget(self.correction_path)
         telemetry_layout.addStretch(1)
-        workspace.addWidget(telemetry_panel)
-        workspace.setStretchFactor(0, 1)
-        workspace.setStretchFactor(1, 0)
-        workspace.setSizes([760, 290])
         layout.addWidget(workspace, 1)
 
         rosbag_panel = Panel(self, "lidarRosbagPanel")
@@ -427,11 +288,11 @@ class LidarPage(QWidget):
         rosbag_layout.setSpacing(7)
         rosbag_header = QHBoxLayout()
         rosbag_header.setContentsMargins(0, 0, 0, 0)
-        rosbag_header.addWidget(SectionHeader("rosbag 录制与回放", "真实 /hesai/points 数据流"))
+        rosbag_header.addWidget(SectionHeader("回放数据", "请先停止实时采集，再启动回放。"))
         rosbag_header.addStretch(1)
         self.rosbag_status = QLabel("rosbag 就绪")
         self.rosbag_status.setObjectName("lidarRosbagStatus")
-        rosbag_header.addWidget(self.rosbag_status)
+        self.rosbag_status.setWordWrap(True)
         rosbag_layout.addLayout(rosbag_header)
 
         rosbag_grid = QGridLayout()
@@ -469,6 +330,8 @@ class LidarPage(QWidget):
         for widget in (
                 self.record_root, self.record_name, self.bag_path):
             widget.setMinimumWidth(0)
+            widget.setToolTip(widget.text())
+            widget.textChanged.connect(widget.setToolTip)
         self.record_root_label = QLabel("录制目录")
         self.record_name_label = QLabel("bag 名称")
         self.bag_path_label = QLabel("回放目录")
@@ -478,12 +341,43 @@ class LidarPage(QWidget):
                 self.bag_path_label, self.play_rate_label):
             label.setObjectName("lidarFieldLabel")
         rosbag_layout.addLayout(rosbag_grid)
-        self.bag_info = QLabel("未选择 rosbag；录制前会确认 /hesai/points 已存在，回放点云显示在上方大画布。")
+        self.bag_info = QLabel("选择含 metadata.yaml 的 rosbag2 目录，回放点云将在主画布显示。")
         self.bag_info.setObjectName("lidarTelemetryHint")
         self.bag_info.setWordWrap(True)
         self.bag_info.setTextInteractionFlags(Qt.TextSelectableByMouse)
         rosbag_layout.addWidget(self.bag_info)
-        layout.insertWidget(1, rosbag_panel)
+        rosbag_layout.addStretch(1)
+
+        record_panel = Panel(self, "lidarRosbagPanel")
+        record_layout = QVBoxLayout(record_panel)
+        record_layout.setContentsMargins(12, 10, 12, 10)
+        record_layout.setSpacing(8)
+        record_layout.addWidget(SectionHeader(
+            "录制点云", "录制前会确认 /hesai/points 数据流已存在。"))
+        self.record_grid = QGridLayout()
+        self.record_grid.setHorizontalSpacing(7)
+        self.record_grid.setVerticalSpacing(7)
+        record_layout.addLayout(self.record_grid)
+        record_layout.addStretch(1)
+
+        self.inspector = QTabWidget()
+        self.inspector.setObjectName("workbenchTabs")
+        self.inspector.setMinimumWidth(0)
+        self.inspector.setDocumentMode(False)
+        for name, panel in (("监测", telemetry_panel), ("设备", settings_panel),
+                            ("录制", record_panel), ("回放", rosbag_panel)):
+            scroll = QScrollArea()
+            scroll.setObjectName("inspectorScroll")
+            scroll.setFrameShape(QFrame.NoFrame)
+            scroll.setWidgetResizable(True)
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            scroll.setMinimumWidth(0)
+            scroll.setWidget(panel)
+            self.inspector.addTab(scroll, name)
+        workspace.addWidget(self.inspector)
+        workspace.setStretchFactor(0, 1)
+        workspace.setStretchFactor(1, 0)
+        self.inspector_toggle.toggled.connect(self._set_inspector_visible)
 
         summary_panel = Panel(self, "lidarSummaryPanel")
         summary_layout = QHBoxLayout(summary_panel)
@@ -494,6 +388,7 @@ class LidarPage(QWidget):
         self.summary.setObjectName("lidarTelemetryHint")
         self.summary.setWordWrap(True)
         summary_layout.addWidget(self.summary, 1)
+        summary_layout.addWidget(self.rosbag_status, 1)
         layout.addWidget(summary_panel)
 
         if log_bus is None:
@@ -542,62 +437,55 @@ class LidarPage(QWidget):
         self._apply_rosbag_layout()
 
     def _apply_network_layout(self):
-        """Use two network-field columns when the LiDAR page is narrow."""
+        """Keep device fields readable inside the narrow inspector."""
         if not hasattr(self, "network_fields"):
             return
-        available = self.width()
-        if available <= 0:
-            return
-        narrow = available < 900
         fields = self.network_fields
-        while fields.count():
-            fields.takeAt(0)
-        for column in range(8):
-            fields.setColumnStretch(column, 0)
-
-        if narrow:
-            for index, (label, control) in enumerate(self.network_field_pairs):
-                row = index // 2
-                column = (index % 2) * 2
-                fields.addWidget(label, row, column)
-                fields.addWidget(control, row, column + 1)
-                fields.setColumnStretch(column + 1, 1)
-            correction_label, correction, choose = self.correction_field_items
-            fields.addWidget(correction_label, 2, 0)
-            fields.addWidget(correction, 2, 1, 1, 2)
-            fields.addWidget(choose, 2, 3)
-            fields.setColumnStretch(3, 1)
+        if fields.count():
             return
-
-        for column, (label, control) in enumerate(self.network_field_pairs):
-            fields.addWidget(label, 0, column * 2)
-            fields.addWidget(control, 0, column * 2 + 1)
-            fields.setColumnStretch(column * 2 + 1, 1)
+        for row, (label, control) in enumerate(self.network_field_pairs):
+            control.setMinimumWidth(0)
+            fields.addWidget(label, row, 0)
+            fields.addWidget(control, row, 1)
         correction_label, correction, choose = self.correction_field_items
-        fields.addWidget(correction_label, 1, 0)
-        fields.addWidget(correction, 1, 1, 1, 6)
-        fields.addWidget(choose, 1, 7)
-        fields.setColumnStretch(7, 1)
+        correction.setMinimumWidth(0)
+        fields.addWidget(correction_label, 4, 0, 1, 2)
+        fields.addWidget(correction, 5, 0, 1, 2)
+        fields.addWidget(choose, 6, 1)
+        fields.setColumnStretch(1, 1)
 
     def _apply_responsive_layout(self):
-        """Stack the point-cloud and telemetry surfaces when width is tight."""
-        if not hasattr(self, "workspace"):
+        """Use a focus switch on small screens instead of tiny stacked panels."""
+        if not hasattr(self, "inspector"):
             return
         narrow = self.width() < 900
+        if narrow == self._compact_layout:
+            return
+        self._compact_layout = narrow
         if narrow:
             self.workspace.setOrientation(Qt.Vertical)
-            self.telemetry_panel.setMinimumWidth(0)
-            self.telemetry_panel.setMaximumWidth(16777215)
-            self.telemetry_panel.setSizePolicy(
-                QSizePolicy.Expanding, QSizePolicy.Preferred)
-            self.workspace.setSizes([520, 300])
+            self.inspector.setMaximumWidth(16777215)
+            self.inspector.setMaximumHeight(16777215)
         else:
             self.workspace.setOrientation(Qt.Horizontal)
-            self.telemetry_panel.setMinimumWidth(245)
-            self.telemetry_panel.setMaximumWidth(360)
-            self.telemetry_panel.setSizePolicy(
-                QSizePolicy.Preferred, QSizePolicy.Expanding)
-            self.workspace.setSizes([760, 290])
+            self.inspector.setMaximumWidth(420)
+            self.inspector.setMaximumHeight(16777215)
+            self.workspace.setSizes([max(400, self.width() - 340), 330])
+        visible = not narrow if self._inspector_override is None else self._inspector_override
+        self.inspector_toggle.blockSignals(True)
+        self.inspector_toggle.setChecked(visible)
+        self.inspector_toggle.blockSignals(False)
+        self._apply_inspector_visibility(visible)
+
+    def _set_inspector_visible(self, visible):
+        self._inspector_override = bool(visible)
+        self._apply_inspector_visibility(visible)
+
+    def _apply_inspector_visibility(self, visible):
+        self.inspector.setVisible(visible)
+        self.view_panel.setVisible(not (visible and self._compact_layout))
+        self.inspector_toggle.setText(
+            "返回点云" if visible and self._compact_layout else "参数与数据")
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -605,51 +493,42 @@ class LidarPage(QWidget):
         self._apply_network_layout()
         self._apply_rosbag_layout()
 
+    def heightForWidth(self, width):
+        """Let the canvas shrink before the containing page starts scrolling.
+
+        Wrapped status labels make QWidget report a height-for-width policy.
+        Its default implementation then adds the splitter's *preferred* height,
+        including every inspector tab, to the page's outer scroll minimum.
+        The flexible canvas and locally scrollable tabs need only their actual
+        minimum height; otherwise a 534 px viewport gets a 626 px page.
+        """
+        layout = self.layout()
+        return layout.minimumHeightForWidth(width) if layout else -1
+
     def _apply_rosbag_layout(self):
-        if not hasattr(self, "rosbag_grid"):
+        if not hasattr(self, "record_grid") or self.record_grid.count():
             return
+        record = self.record_grid
+        record.addWidget(self.record_root_label, 0, 0, 1, 2)
+        record.addWidget(self.record_root, 1, 0, 1, 2)
+        record.addWidget(self.record_choose, 2, 1)
+        record.addWidget(self.record_name_label, 3, 0, 1, 2)
+        record.addWidget(self.record_name, 4, 0, 1, 2)
+        record.addWidget(self.record_start, 5, 0)
+        record.addWidget(self.record_stop, 5, 1)
+        record.setColumnStretch(0, 1)
+        record.setColumnStretch(1, 1)
         grid = self.rosbag_grid
-        while grid.count():
-            grid.takeAt(0)
-        for column in range(10):
-            grid.setColumnStretch(column, 0)
-        narrow = self.width() < 900
-        if narrow:
-            grid.addWidget(self.record_root_label, 0, 0)
-            grid.addWidget(self.record_root, 0, 1, 1, 2)
-            grid.addWidget(self.record_choose, 0, 3)
-            grid.addWidget(self.record_name_label, 1, 0)
-            grid.addWidget(self.record_name, 1, 1)
-            grid.addWidget(self.record_start, 1, 2)
-            grid.addWidget(self.record_stop, 1, 3)
-            grid.addWidget(self.bag_path_label, 2, 0)
-            grid.addWidget(self.bag_path, 2, 1, 1, 2)
-            grid.addWidget(self.bag_choose, 2, 3)
-            grid.addWidget(self.play_rate_label, 3, 0)
-            grid.addWidget(self.play_rate, 3, 1)
-            grid.addWidget(self.play_loop, 3, 2)
-            grid.addWidget(self.play_start, 3, 3)
-            grid.addWidget(self.play_stop, 4, 3)
-            grid.setColumnStretch(1, 1)
-            grid.setColumnStretch(2, 1)
-            return
-        grid.addWidget(self.record_root_label, 0, 0)
-        grid.addWidget(self.record_root, 0, 1, 1, 2)
-        grid.addWidget(self.record_choose, 0, 3)
-        grid.addWidget(self.record_name_label, 0, 4)
-        grid.addWidget(self.record_name, 0, 5)
-        grid.addWidget(self.record_start, 0, 6)
-        grid.addWidget(self.record_stop, 0, 7)
-        grid.addWidget(self.bag_path_label, 1, 0)
-        grid.addWidget(self.bag_path, 1, 1, 1, 3)
-        grid.addWidget(self.bag_choose, 1, 4)
-        grid.addWidget(self.play_rate_label, 1, 5)
-        grid.addWidget(self.play_rate, 1, 6)
-        grid.addWidget(self.play_loop, 1, 7)
-        grid.addWidget(self.play_start, 1, 8)
-        grid.addWidget(self.play_stop, 1, 9)
-        for column in (1, 2, 3, 5):
-            grid.setColumnStretch(column, 1)
+        grid.addWidget(self.bag_path_label, 0, 0, 1, 2)
+        grid.addWidget(self.bag_path, 1, 0, 1, 2)
+        grid.addWidget(self.bag_choose, 2, 1)
+        grid.addWidget(self.play_rate_label, 3, 0)
+        grid.addWidget(self.play_rate, 3, 1)
+        grid.addWidget(self.play_loop, 4, 0, 1, 2)
+        grid.addWidget(self.play_start, 5, 0)
+        grid.addWidget(self.play_stop, 5, 1)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
 
     def _section_label(self, text):
         label = QLabel(text)
@@ -697,15 +576,30 @@ class LidarPage(QWidget):
         label.update()
 
     def _set_link_state(self, state, text, data_state):
+        # An intentionally stopped device is neutral, not a fault. Retain the
+        # semantic state used by acquisition controls and style it separately.
+        idle_messages = {
+            "激光雷达未启动": "未启动",
+            "激光雷达采集已停止": "已停止",
+            "正在停止激光雷达采集…": "正在停止…",
+        }
+        tone = "neutral" if state == "offline" and text in idle_messages else state
+        if state == "waiting":
+            tone = "neutral"
+        self.state_dot.setProperty("tone", tone)
+        self.state.setProperty("tone", tone)
         self._set_label_state(self.state_dot, state)
         self._set_label_state(self.state, state)
-        self.state.setText(text)
+        self.state.setText(idle_messages.get(text, text))
+        self.state.setToolTip(text)
         self.info_values["stale"].setText(data_state)
         self._set_label_state(
             self.info_values["stale"],
             "good" if state == "online" else
-            "warning" if state == "stale" else "bad")
+            "warning" if state in ("stale", "waiting") else
+            "neutral" if tone == "neutral" else "bad")
         self.view.set_stream_state(state)
+        self.presentation_changed.emit()
 
     def _refresh_config_status(self):
         source = self.source_port.value()
@@ -947,7 +841,7 @@ class LidarPage(QWidget):
                 self.choose):
             widget.setEnabled(not active)
         if active and self.state.property("state") == "offline":
-            self._set_link_state("stale", "正在等待点云…", "等待数据")
+            self._set_link_state("waiting", "正在等待点云…", "等待数据")
         elif not active and self.state.property("state") == "online":
             self._set_link_state("offline", "激光雷达未启动", "未启动")
 
@@ -968,7 +862,7 @@ class LidarPage(QWidget):
             widget.setEnabled(not active)
         if active:
             self.view.set_source_label("PLAYBACK", _FRAME_ID)
-            self._set_link_state("stale", "等待 rosbag 点云…", "回放等待")
+            self._set_link_state("waiting", "等待 rosbag 点云…", "回放等待")
         elif not self._active:
             self.view.set_source_label("LIVE", _FRAME_ID)
 
@@ -985,18 +879,10 @@ class LidarPage(QWidget):
             self.stats.setText("等待点云数据")
 
     def _on_controller_status(self, text):
-        self.state.setText(text)
-        if "已中断" in text:
-            self._set_link_state("stale", text, "stale / 无实时数据")
-        elif "采集中" in text:
-            self._set_link_state("online", text, "实时")
-        elif "退出" in text or "停止" in text or "未启动" in text:
-            self._set_link_state("offline", text, "未启动")
-        else:
-            self._set_link_state(
-                "stale" if self._active else "offline",
-                text,
-                "等待数据" if self._active else "未启动")
+        state, _summary = lidar_status_presentation(text)
+        data_state = {"stale": "stale / 无实时数据", "online": "实时",
+                      "offline": "未启动", "waiting": "等待数据", "error": "不可用"}[state]
+        self._set_link_state(state, text, data_state)
 
     def show_frame(self, frame):
         if self._playback_active:

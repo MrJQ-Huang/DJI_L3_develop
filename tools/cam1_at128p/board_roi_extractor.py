@@ -17,8 +17,10 @@ import matplotlib.pyplot as plt
 from scipy.spatial import cKDTree
 from scipy import ndimage
 from scipy.optimize import least_squares
-from rclpy.serialization import deserialize_message
-from sensor_msgs.msg import PointCloud2
+try:
+    from .camera_identity import resolve_camera_identity
+except ImportError:
+    from camera_identity import resolve_camera_identity
 
 ROOT=None
 OUT=None
@@ -26,25 +28,39 @@ SCENES=[]
 INTR=None
 K=None
 D=None
+IDENTITY=None
 HOLES=np.array([[-.25,-.2,0],[.25,-.2,0],[-.25,.2,0],[.25,.2,0]])
 MARKERS={1:(-.55,-.35),2:(.55,-.35),3:(-.55,.35),4:(.55,.35)}
 OFF=np.array([[-.1,-.1,0],[.1,-.1,0],[.1,.1,0],[-.1,.1,0]])
 
-def configure(session, intrinsics, output=None):
-    global ROOT, OUT, SCENES, INTR, K, D
+def configure(session, intrinsics, output=None, serial=None, allow_legacy_identity=False):
+    global ROOT, OUT, SCENES, INTR, K, D, IDENTITY
     ROOT=Path(session).expanduser().resolve()
     OUT=(Path(output).expanduser().resolve() if output else ROOT/'calibration_results')
     INTR=Path(intrinsics).expanduser().resolve()
     SCENES=sorted(item for item in ROOT.glob('scene_*') if item.is_dir())
     if len(SCENES)<3:
         raise RuntimeError(f'{ROOT} 中至少需要 3 个 scene_* 目录')
-    intr=json.loads(INTR.read_text(encoding='utf-8'));K=np.array(intr['K']);D=np.array(intr['D'])
+    intr=json.loads(INTR.read_text(encoding='utf-8'))
+    IDENTITY=resolve_camera_identity(SCENES,intr,serial,allow_legacy_identity)
+    K=np.array(intr['K']);D=np.array(intr['D'])
+    size=intr.get('image_size')
+    if size is None and 'image_width' in intr and 'image_height' in intr:
+        size=[intr['image_width'],intr['image_height']]
+    if not size:
+        raise RuntimeError('内参缺少图像分辨率，无法核验采集数据')
+    for scene in SCENES:
+        image=cv2.imread(str(scene/'image.png'))
+        if image is None or list(size)!=[image.shape[1],image.shape[0]]:
+            raise RuntimeError(f'{scene.name} 原图无法读取或分辨率与内参不一致')
     OUT.mkdir(parents=True,exist_ok=True)
 
 def dump(path,data):
     path.write_text(json.dumps(data,indent=2,ensure_ascii=False))
 
 def read_frame(scene,index):
+    from rclpy.serialization import deserialize_message
+    from sensor_msgs.msg import PointCloud2
     db=next((scene/'at128p').glob('*.db3'))
     with sqlite3.connect('file:'+str(db)+'?mode=ro',uri=True) as conn:
         rec=conn.execute('SELECT timestamp,data FROM messages ORDER BY timestamp LIMIT 1 OFFSET ?',(int(index),)).fetchone()
@@ -268,15 +284,17 @@ def solve():
           'translation_delta_m':float(np.linalg.norm(tt-t)),
           'rotation_delta_deg':float(np.rad2deg(np.linalg.norm(cv2.Rodrigues(r@R.T)[0])))})
     result={'status':'multi_scene_estimate_with_held_out_validation','method':'local ArUco PnP + independent LiDAR circle fits + robust 3D rigid alignment, not official FAST-Calib executable',
-      'source_frame':'at128p_lidar','target_frame':'cam1_optical_frame','camera_serial':'DB2189859',
+      'source_frame':'at128p_lidar',**IDENTITY,
       'equation':'p_camera = R @ p_lidar + t','translation_unit':'m',
       'T_camera_from_lidar':T.tolist(),'T_lidar_from_camera':np.linalg.inv(T).tolist(),
       'train_scenes':[i+1 for i in train],'validation_scenes':[i+1 for i in test],'excluded_scenes':[6],
       'metrics':metrics,'leave_one_scene_out':loo,'intrinsics_path':str(INTR),'K':K.tolist(),'D':D.tolist(),
       'limits':['Static-only calibration; timestamps not hardware synchronized','PnP-derived camera hole centers are model inferred, not independent observed circle centers','No final TF automatically published','Lidar hole radius and plane selection have systematic errors','Validation uses scenes 9/10, not optimized on these scenes']}
-    dump(OUT/'extrinsic_cam1_at128p.json',result)
+    basename=('extrinsic_cam1_at128p' if IDENTITY['camera_serial']=='DB2189859'
+              else f"extrinsic_{IDENTITY['camera_serial']}_at128p")
+    dump(OUT/f'{basename}.json',result)
     import yaml
-    (OUT/'extrinsic_cam1_at128p.yaml').write_text(yaml.safe_dump(result,sort_keys=False,allow_unicode=True))
+    (OUT/f'{basename}.yaml').write_text(yaml.safe_dump(result,sort_keys=False,allow_unicode=True))
     print('T_camera_from_lidar',T,flush=True)
 
 if __name__=='__main__':
@@ -285,8 +303,11 @@ if __name__=='__main__':
     parser.add_argument('--session',type=Path,required=True)
     parser.add_argument('--intrinsics',type=Path,required=True)
     parser.add_argument('--output',type=Path)
+    parser.add_argument('--serial',help='预期相机序列号；必须匹配会话和内参元数据')
+    parser.add_argument('--allow-legacy-identity',action='store_true',
+                        help='仅配合显式 --serial 人工确认缺少身份的历史数据，不覆盖身份冲突')
     args=parser.parse_args()
-    configure(args.session,args.intrinsics,args.output)
+    configure(args.session,args.intrinsics,args.output,args.serial,args.allow_legacy_identity)
     if args.stage=='all':
         audit();extract()
     else:

@@ -5,29 +5,42 @@ import argparse
 from pathlib import Path
 import sys
 
-from PyQt5.QtCore import QProcess, QProcessEnvironment
+from PyQt5.QtCore import QProcess, QProcessEnvironment, Qt
 from PyQt5.QtWidgets import (
-    QApplication, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
-    QMainWindow, QMessageBox, QPushButton, QSpinBox, QTextEdit, QVBoxLayout, QWidget,
+    QApplication, QFileDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout,
+    QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton, QScrollArea,
+    QSpinBox, QTabWidget, QTextEdit, QVBoxLayout, QWidget,
 )
 
-from fast_calib_runner import DEFAULT_ADAPTER, DEFAULT_INTRINSICS
-
-
 HERE = Path(__file__).resolve().parent
+PROJECT_ROOT = HERE.parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from calibration_system.core.theme import apply_theme
+from tools.cam1_at128p.camera_identity import validate_session_identity
+
+# Keep startup independent of ROS; the runner loads ROS only in its subprocess.
+# The adapter is the runner's existing default, not a second calibration config.
+DEFAULT_ADAPTER = HERE / "fast_calib_offline"
 
 
 class FastCalibWindow(QMainWindow):
-    def __init__(self, session):
+    def __init__(self, session, intrinsics=None, serial=None):
         super().__init__()
-        self.setWindowTitle("cam1–AT128P FAST-Calib 外参求解")
-        self.resize(980, 650)
+        self.setWindowTitle("相机–AT128P FAST-Calib 外参求解")
+        available = QApplication.primaryScreen().availableGeometry()
+        self.resize(min(980, available.width()), min(680, available.height()))
+        self.setMinimumSize(560, 420)
         self.process = None
         self.operation = None
         self.result_path = None
 
         self.session = QLineEdit(str(session))
-        self.intrinsics = QLineEdit(str(DEFAULT_INTRINSICS))
+        self.intrinsics = QLineEdit(str(intrinsics) if intrinsics else "")
+        self.intrinsics.setPlaceholderText("选择与采集相机序列号匹配的内参 JSON")
+        self.serial = QLineEdit(str(serial or ""))
+        self.serial.setPlaceholderText("留空时从会话与内参元数据核验")
         self.roi_source = QLineEdit(str(session / "calibration_results"))
         self.adapter = QLineEdit(str(DEFAULT_ADAPTER))
         self.holdout = QSpinBox()
@@ -35,8 +48,13 @@ class FastCalibWindow(QMainWindow):
         self.holdout.setValue(6)
 
         form = QFormLayout()
+        form.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        form.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+        form.setHorizontalSpacing(16)
+        form.setVerticalSpacing(10)
         form.addRow("采集会话（含 scene_*）", self.path_row(self.session, "dir"))
-        form.addRow("cam1 内参 intrinsics.json", self.path_row(self.intrinsics, "file"))
+        form.addRow("相机序列号", self.serial)
+        form.addRow("相机内参 intrinsics.json", self.path_row(self.intrinsics, "file"))
         form.addRow("板面 ROI 辅助目录", self.path_row(self.roi_source, "dir"))
         form.addRow("FAST-Calib 离线适配器", self.path_row(self.adapter, "dir"))
         form.addRow("末尾留出验证组数", self.holdout)
@@ -46,25 +64,62 @@ class FastCalibWindow(QMainWindow):
             "fast_calib_roi.json，否则读取辅助目录下 NN/board.npz。官方 multi_scene.cpp "
             "只使用最后三个成功训练记录；结果不会自动发布 TF。")
         help_text.setWordWrap(True)
+        help_text.setObjectName("mutedText")
 
         self.roi_button = QPushButton("生成/刷新板面 ROI")
         self.check_button = QPushButton("检查输入")
         self.run_button = QPushButton("开始 FAST-Calib 求解")
+        self.run_button.setObjectName("primaryButton")
         self.stop_button = QPushButton("停止")
+        self.stop_button.setObjectName("fastCalibDangerButton")
         self.stop_button.setEnabled(False)
         self.open_button = QPushButton("打开结果目录")
         self.open_button.setEnabled(False)
-        buttons = QHBoxLayout()
-        for button in (self.roi_button, self.check_button, self.run_button, self.stop_button, self.open_button):
-            buttons.addWidget(button)
+        buttons = QGridLayout()
+        buttons.setHorizontalSpacing(8)
+        buttons.setVerticalSpacing(8)
+        for index, button in enumerate((self.roi_button, self.check_button,
+                                        self.run_button, self.open_button, self.stop_button)):
+            buttons.addWidget(button, index // 3, index % 3)
+        for column in range(3):
+            buttons.setColumnStretch(column, 1)
 
         self.log = QTextEdit()
+        self.log.setObjectName("fastCalibLocalLog")
         self.log.setReadOnly(True)
+        self.log.document().setMaximumBlockCount(3000)
         layout = QVBoxLayout()
-        layout.addWidget(help_text)
-        layout.addLayout(form)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.setSpacing(12)
+        title = QLabel("相机 × AT128P · 离线外参求解")
+        title.setObjectName("pageTitle")
+        title.setWordWrap(True)
+        layout.addWidget(title)
+        self.task_status = QLabel("工具就绪 · 确认输入后生成 ROI、检查并求解")
+        self.task_status.setObjectName("readout")
+        self.task_status.setWordWrap(True)
+        layout.addWidget(self.task_status)
+        self.tabs = QTabWidget()
+        self.tabs.setDocumentMode(False)
+        inputs = QWidget()
+        input_layout = QVBoxLayout(inputs)
+        input_layout.setContentsMargins(14, 14, 14, 14)
+        input_layout.setSpacing(14)
+        input_layout.addLayout(form)
+        input_layout.addWidget(help_text)
+        note = QLabel("输出为相机—激光雷达外参；不会自动发布 TF，也不代表车辆坐标系标定完成。")
+        note.setObjectName("mutedText")
+        note.setWordWrap(True)
+        input_layout.addWidget(note)
+        input_layout.addStretch(1)
+        scroll = QScrollArea()
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(inputs)
+        self.tabs.addTab(scroll, "01  输入与 ROI")
+        self.tabs.addTab(self.log, "02  任务输出")
+        layout.addWidget(self.tabs, 1)
         layout.addLayout(buttons)
-        layout.addWidget(self.log, 1)
         container = QWidget()
         container.setLayout(layout)
         self.setCentralWidget(container)
@@ -76,6 +131,10 @@ class FastCalibWindow(QMainWindow):
         self.open_button.clicked.connect(self.open_result)
 
     def path_row(self, edit, kind):
+        edit.setMinimumWidth(0)
+        edit.setCursorPosition(0)
+        edit.setToolTip(edit.text())
+        edit.textChanged.connect(edit.setToolTip)
         row = QWidget()
         layout = QHBoxLayout(row)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -95,16 +154,17 @@ class FastCalibWindow(QMainWindow):
             edit.setText(selected)
 
     def command(self, operation):
+        identity_args = ["--serial", self.serial.text().strip()] if self.serial.text().strip() else []
         if operation in ("roi", "roi_auto"):
             return [
                 str(HERE / "board_roi_extractor.py"), "all",
                 "--session", self.session.text(), "--intrinsics", self.intrinsics.text(),
-                "--output", self.roi_source.text(),
+                "--output", self.roi_source.text(), *identity_args,
             ]
         command = [
             str(HERE / "fast_calib_runner.py"), "--session", self.session.text(),
             "--intrinsics", self.intrinsics.text(), "--roi-source", self.roi_source.text(),
-            "--adapter", self.adapter.text(), "--holdout", str(self.holdout.value()),
+            "--adapter", self.adapter.text(), "--holdout", str(self.holdout.value()), *identity_args,
         ]
         if operation == "check":
             command.append("--dry-run")
@@ -131,6 +191,14 @@ class FastCalibWindow(QMainWindow):
 
     def start(self, operation):
         if self.process is not None:
+            return
+        try:
+            if not self.intrinsics.text().strip():
+                raise RuntimeError("请先选择与采集相机匹配的内参 JSON，不能沿用另一台相机内参")
+            validate_session_identity(self.session.text(), self.intrinsics.text(),
+                                      self.serial.text().strip() or None)
+        except RuntimeError as exc:
+            QMessageBox.warning(self, "相机身份检查未通过", str(exc))
             return
         if operation == "solve":
             missing = self.missing_roi_indices()
@@ -159,6 +227,8 @@ class FastCalibWindow(QMainWindow):
             "solve": "正在运行 FAST-Calib；请勿移动或删除采集目录…",
         }
         self.log.append(messages[operation])
+        self.task_status.setText(messages[operation])
+        self.tabs.setCurrentIndex(1)
         process = QProcess(self)
         process.setProgram("/usr/bin/python3")
         process.setArguments(self.command(operation))
@@ -202,6 +272,8 @@ class FastCalibWindow(QMainWindow):
             self.log.append("\n完成。" if code == 0 else f"\n失败，退出码 {code}。请查看上方最后一条 ERROR 和各组 run.log。")
         self.process = None
         self.operation = None
+        self.task_status.setText("任务完成 · 请查看输出并检查结果" if code == 0
+                                 else f"任务失败 · 退出码 {code}，请检查任务输出")
         self.roi_button.setEnabled(True)
         self.check_button.setEnabled(True)
         self.run_button.setEnabled(True)
@@ -232,9 +304,14 @@ class FastCalibWindow(QMainWindow):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--session", type=Path, required=True)
+    parser.add_argument("--intrinsics", type=Path, help="匹配采集相机的内参文件；GUI不默认使用历史cam1内参")
+    parser.add_argument("--serial", help="预期相机序列号；必须匹配会话及内参")
     args = parser.parse_args()
+    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
+    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
     app = QApplication(sys.argv[:1])
-    window = FastCalibWindow(args.session.expanduser().resolve())
+    apply_theme(app)
+    window = FastCalibWindow(args.session.expanduser().resolve(), args.intrinsics, args.serial)
     window.show()
     return app.exec_()
 

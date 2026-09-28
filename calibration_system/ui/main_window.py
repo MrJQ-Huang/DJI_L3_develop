@@ -18,7 +18,7 @@ import time
 
 import cv2
 import numpy as np
-from PyQt5.QtCore import QProcess, QPointF, QRectF, Qt, QThread, QTimer, pyqtSignal
+from PyQt5.QtCore import QProcess, QPointF, QRectF, QSize, Qt, QThread, QTimer, pyqtSignal
 from PyQt5.QtGui import (QBrush, QColor, QFont, QImage, QKeySequence,
                          QPainter, QPen, QPixmap)
 from PyQt5.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox,
@@ -27,6 +27,7 @@ from PyQt5.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox,
                              QMainWindow, QMessageBox,
                              QPlainTextEdit, QPushButton, QSizePolicy, QSlider,
                              QScrollArea, QShortcut, QSpinBox, QStackedWidget, QStyle,
+                             QTabWidget, QSplitter,
                              QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 from calibration_system.camera.intrinsic_calibration import object_grid
@@ -34,7 +35,7 @@ from calibration_system.camera.hikrobot_capture import (
     DEFAULT_MVS, camera_metadata, check, enumerate_cameras, grab_frame,
     load_sdk, select_camera, verify_camera_identity)
 from calibration_system.camera.stereo_dialog import StereoCalibrationDialog
-from calibration_system.core.theme import apply_theme
+from calibration_system.core.theme import COLORS, apply_theme
 from calibration_system.lidar.cam1_at128p_page import Cam1At128pCalibPage
 from calibration_system.lidar.page import LidarPage
 from calibration_system.radar.calibration import (
@@ -42,9 +43,10 @@ from calibration_system.radar.calibration import (
     rotation_to_quaternion, rotation_to_rpy)
 from calibration_system.radar.view import RadarPointCloudView, RadarRangePanel
 from calibration_system.ui.components import (
-    Panel, SectionHeader, SharedLogPanel, SharedLogProxy, StatusChip,
+    Panel, SectionHeader, SharedLogPanel, SharedLogProxy, StatusChip, ViewportLayout,
     configure_readout)
 from calibration_system.ui.overview_page import OverviewPage
+from calibration_system.ui.icons import navigation_icon, sidebar_toggle_icon
 from calibration_system.ui.shared_logging import LogLevel, LogSource, SharedLogBus
 
 
@@ -430,7 +432,7 @@ class RadarTopDownView(QWidget):
     def paintEvent(self, _event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        painter.fillRect(self.rect(), QColor("#0B1215"))
+        painter.fillRect(self.rect(), QColor(COLORS["canvas"]))
         margin = 28.0
         area = QRectF(margin, margin, max(1.0, self.width() - 2 * margin),
                       max(1.0, self.height() - 2 * margin))
@@ -441,33 +443,33 @@ class RadarTopDownView(QWidget):
         painter.setFont(QFont("Sans", 10))
         for distance in range(0, int(self.max_range_m) + 1, 5):
             y = origin.y() - distance * scale
-            painter.setPen(QPen(QColor("#25383D"), 1))
+            painter.setPen(QPen(QColor(COLORS["plot_grid_major"]), 1))
             painter.drawLine(QPointF(area.left(), y), QPointF(area.right(), y))
-            painter.setPen(QColor("#B0C1BE"))
+            painter.setPen(QColor(COLORS["canvas_text"]))
             painter.drawText(QPointF(area.left() + 3, y - 3), f"{distance} m")
         for lateral in range(-int(self.max_range_m), int(self.max_range_m) + 1, 5):
             x = origin.x() - lateral * scale
-            painter.setPen(QPen(QColor("#1D3035"), 1))
+            painter.setPen(QPen(QColor(COLORS["plot_grid"]), 1))
             painter.drawLine(QPointF(x, area.top()), QPointF(x, area.bottom()))
 
-        painter.setPen(QPen(QColor("#5FD9CB"), 2))
-        painter.setBrush(QBrush(QColor("#5FD9CB")))
+        painter.setPen(QPen(QColor(COLORS["primary"]), 2))
+        painter.setBrush(QBrush(QColor(COLORS["primary"])))
         painter.drawEllipse(origin, 4, 4)
-        painter.setPen(QColor("#D2E2DF"))
+        painter.setPen(QColor(COLORS["canvas_title"]))
         painter.drawText(QPointF(origin.x() + 7, origin.y() - 5), "ARS548")
 
         if not self.detection or not self.detection.get("detected"):
-            painter.setPen(QColor("#AFC0BE"))
+            painter.setPen(QColor(COLORS["canvas_text"]))
             painter.setFont(QFont("Sans", 12))
             painter.drawText(area, Qt.AlignCenter, "等待角反检测")
             return
 
         target = QPointF(origin.x() - self.detection["y"] * scale,
                          origin.y() - self.detection["x"] * scale)
-        painter.setPen(QPen(QColor("#E7B863"), 2))
+        painter.setPen(QPen(QColor(COLORS["warning"]), 2))
         painter.drawLine(origin, target)
-        painter.setPen(QPen(QColor("#ffffff"), 2))
-        painter.setBrush(QBrush(QColor("#FF5C5C")))
+        painter.setPen(QPen(QColor(COLORS["surface"]), 2))
+        painter.setBrush(QBrush(QColor(COLORS["error"])))
         painter.drawEllipse(target, 8, 8)
 
 
@@ -477,7 +479,7 @@ class RadarPage(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("radarPage")
-        layout = QVBoxLayout(self)
+        layout = ViewportLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(12)
 
@@ -485,22 +487,23 @@ class RadarPage(QWidget):
         controls_layout = QVBoxLayout(controls_panel)
         controls_layout.setContentsMargins(14, 12, 14, 12)
         controls_layout.setSpacing(8)
-        controls_layout.addWidget(SectionHeader("驱动与采集", "连接、目标距离约束和点位文件"))
         controls = QHBoxLayout()
         self.connect_button = QPushButton("连接雷达显示")
+        self.connect_button.setObjectName("primaryButton")
         controls.addWidget(self.connect_button)
-        controls.addWidget(QLabel("距离提示(m，0=自动)"))
+        distance_row = QHBoxLayout()
+        distance_row.addWidget(QLabel("距离 (m，0=自动)"))
         self.expected_range = QDoubleSpinBox()
         self.expected_range.setRange(0.0, 20.0)
         self.expected_range.setDecimals(1)
         self.expected_range.setValue(0.0)
-        controls.addWidget(self.expected_range)
-        controls.addWidget(QLabel("±"))
+        distance_row.addWidget(self.expected_range)
+        distance_row.addWidget(QLabel("±"))
         self.range_tolerance = QDoubleSpinBox()
         self.range_tolerance.setRange(0.2, 10.0)
         self.range_tolerance.setDecimals(1)
         self.range_tolerance.setValue(1.5)
-        controls.addWidget(self.range_tolerance)
+        distance_row.addWidget(self.range_tolerance)
         self.reacquire_button = QPushButton("重新捕获角反")
         self.reacquire_button.setToolTip("角反移动并停稳后点击；清空旧样本并在下一帧重新选择目标")
         controls.addWidget(self.reacquire_button)
@@ -520,12 +523,14 @@ class RadarPage(QWidget):
         stream_row.addWidget(self.pointcloud_topic, 1)
         self.pointcloud_frame = QLabel("等待消息坐标系")
         self.pointcloud_frame.setObjectName("mutedText")
+        self.pointcloud_frame.setWordWrap(True)
+        self.pointcloud_frame.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         stream_row.addWidget(self.pointcloud_frame)
-        controls_layout.addLayout(stream_row)
         layout.addWidget(controls_panel)
 
-        live_row = QHBoxLayout()
-        live_row.setSpacing(12)
+        live_row = QSplitter(Qt.Horizontal)
+        live_row.setChildrenCollapsible(False)
+        live_row.setHandleWidth(5)
 
         visual_panel = Panel(self, "visualPanel")
         visual_layout = QVBoxLayout(visual_panel)
@@ -534,20 +539,22 @@ class RadarPage(QWidget):
         visual_layout.addWidget(
             SectionHeader("毫米波实时点云", "仅显示 Nebula 发布的真实 ARS548 PointCloud2"))
         self.pointcloud_view = RadarPointCloudView()
+        self.pointcloud_view.setMinimumSize(230, 220)
         # Keep the existing page-level view contract for radar callbacks.
         self.view = self.pointcloud_view
         visual_layout.addWidget(self.pointcloud_view, 1)
-        live_row.addWidget(visual_panel, 3)
+        live_row.addWidget(visual_panel)
 
-        right_column = QWidget(self)
-        right_layout = QVBoxLayout(right_column)
-        right_layout.setContentsMargins(0, 0, 0, 0)
-        right_layout.setSpacing(10)
+        right_column = QTabWidget(self)
+        # The inspector already scrolls its forms internally. Leave enough
+        # room for the canvas at 800 px even when navigation stays expanded.
+        right_column.setMinimumWidth(280)
+        self.inspector = right_column
         self.range_panel = RadarRangePanel()
         self.expected_range.valueChanged.connect(self._update_range_targets)
         self.range_tolerance.valueChanged.connect(self._update_range_targets)
         self._update_range_targets()
-        right_layout.addWidget(self.range_panel, 1)
+        right_column.addTab(_page_scroll_container(self.range_panel), "角反监测")
 
         acquisition = Panel(right_column)
         form = QVBoxLayout(acquisition)
@@ -588,14 +595,14 @@ class RadarPage(QWidget):
         form.addLayout(row)
 
         self.reference_spins = []
-        row = QHBoxLayout()
-        for axis in "XYZ":
-            row.addWidget(QLabel(f"{axis} (m)"))
+        row = QGridLayout()
+        for index, axis in enumerate("XYZ"):
+            row.addWidget(QLabel(f"{axis} (m)"), index, 0)
             spin = QDoubleSpinBox()
             spin.setRange(-1000.0, 1000.0)
             spin.setDecimals(4)
             spin.setSingleStep(0.05)
-            row.addWidget(spin)
+            row.addWidget(spin, index, 1)
             self.reference_spins.append(spin)
         form.addLayout(row)
 
@@ -618,9 +625,24 @@ class RadarPage(QWidget):
         self.point_count.setObjectName("mutedText")
         form.addWidget(self.point_count)
         acquisition.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
-        right_layout.addWidget(acquisition, 0)
-        live_row.addWidget(right_column, 2)
-        layout.addLayout(live_row, 2)
+        right_column.addTab(_page_scroll_container(acquisition), "采集点位")
+        data_source = QWidget()
+        source_layout = QVBoxLayout(data_source)
+        source_layout.addLayout(distance_row)
+        # Vertical arrangement keeps topic and frame names readable in the inspector.
+        while stream_row.count():
+            item = stream_row.takeAt(0)
+            if item.widget() is not None:
+                source_layout.addWidget(item.widget())
+        source_layout.addStretch(1)
+        right_column.addTab(data_source, "数据源")
+        live_row.addWidget(right_column)
+        live_row.setStretchFactor(0, 3)
+        live_row.setStretchFactor(1, 2)
+        live_row.setSizes([720, 370])
+        self.workspace = QTabWidget()
+        self.workspace.addTab(live_row, "实时监测与采点")
+        layout.addWidget(self.workspace, 1)
 
         table_panel = Panel(self)
         table_layout = QVBoxLayout(table_panel)
@@ -630,15 +652,24 @@ class RadarPage(QWidget):
         table_controls.addWidget(SectionHeader("点位数据集"))
         table_controls.addStretch(1)
         self.delete_button = QPushButton("删除选中")
+        self.delete_button.setObjectName("dangerButton")
         table_controls.addWidget(self.delete_button)
-        self.update_reference_button = QPushButton("更新选中参考坐标")
+        self.update_reference_button = QPushButton("应用采点参考值…")
         self.update_reference_button.setToolTip(
-            "使用右上方当前参考系和 XYZ，更新表格选中点；不重新采集雷达数据")
+            "使用“实时监测与采点 → 采集点位”中的参考系和 XYZ，确认后更新选中点；不重新采集雷达数据")
         table_controls.addWidget(self.update_reference_button)
         self.solve_button = QPushButton("计算并导出外参")
         self.solve_button.setObjectName("primaryButton")
         table_controls.addWidget(self.solve_button)
         table_layout.addLayout(table_controls)
+        self.reference_summary = QLabel()
+        self.reference_summary.setObjectName("mutedText")
+        self.reference_summary.setWordWrap(True)
+        table_layout.addWidget(self.reference_summary)
+        self.reference_frame.currentTextChanged.connect(self._update_reference_summary)
+        for spin in self.reference_spins:
+            spin.valueChanged.connect(self._update_reference_summary)
+        self._update_reference_summary()
 
         columns = ("编号", "用途", "建议位置", "参考X", "参考Y", "参考Z",
                    "雷达X", "雷达Y", "雷达Z", "距离", "方位", "俯仰",
@@ -654,26 +685,39 @@ class RadarPage(QWidget):
         self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.table.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.table.setMinimumHeight(120)
+        self.table.setAlternatingRowColors(True)
+        self.table.verticalHeader().setVisible(False)
         table_layout.addWidget(self.table, 1)
 
         self.result = QPlainTextEdit()
         self.result.setReadOnly(True)
-        self.result.setMaximumHeight(108)
+        self.result.setMinimumHeight(100)
+        self.result.setMaximumHeight(170)
         self.result.setPlaceholderText("至少采集 3 个非共线标定点后可求解；建议使用 8-12 个标定点和 3-4 个留出验证点。")
         self.result.setObjectName("logView")
         table_layout.addWidget(self.result)
-        table_panel.setMaximumHeight(380)
-        layout.addWidget(table_panel, 0)
+        self.workspace.addTab(table_panel, "点位数据与外参")
 
     def _update_range_targets(self):
         self.range_panel.set_targets(
             self.expected_range.value(), self.range_tolerance.value())
+
+    def _update_reference_summary(self, *_args):
+        xyz = ", ".join(f"{spin.value():.4f}" for spin in self.reference_spins)
+        self.reference_summary.setText(
+            f"待应用采点参考值：{self.reference_frame.currentText()} · XYZ = ({xyz}) m；"
+            "也可双击表格中的参考 XYZ 直接编辑。")
 
 
 class JointCalibrationWindow(QMainWindow):
     def __init__(self, args):
         super().__init__()
         self.args = args
+        # None follows the window breakpoint until the user explicitly chooses
+        # a sidebar state. Manual choices survive page changes and resizes.
+        self._sidebar_collapsed_override = None
+        self._sidebar_collapsed = False
+        self._sidebar_icons = {state: sidebar_toggle_icon(state) for state in (False, True)}
         self.log_bus = SharedLogBus(self)
         self.log = SharedLogProxy(self.log_bus, LogSource.SYSTEM)
         self.sdk = None
@@ -687,6 +731,7 @@ class JointCalibrationWindow(QMainWindow):
         self._sensor_start_timer.setInterval(150)
         self._sensor_start_timer.timeout.connect(self._start_next_sensor_camera)
         self.cameras = []
+        self.camera_enumeration_error = ""
         self.selected = None
         self.secondary_selected = None
         self.trigger_original = None
@@ -735,7 +780,10 @@ class JointCalibrationWindow(QMainWindow):
 
         self.setWindowTitle(WINDOW_TITLE)
         self.setWindowFlag(Qt.WindowMaximizeButtonHint, True)
-        self.resize(1600, 1000)
+        screen = QApplication.primaryScreen()
+        available = screen.availableGeometry() if screen else None
+        self.resize(min(1600, available.width()) if available else 1366,
+                    min(1000, available.height()) if available else 768)
         QShortcut(QKeySequence(Qt.Key_F11), self, activated=self.toggle_fullscreen)
         QShortcut(QKeySequence(Qt.Key_Escape), self, activated=self.leave_fullscreen)
         root = QWidget(self)
@@ -748,13 +796,13 @@ class JointCalibrationWindow(QMainWindow):
         controls_layout = QVBoxLayout(controls_panel)
         controls_layout.setContentsMargins(14, 10, 14, 10)
         controls_layout.setSpacing(6)
-        controls_layout.addWidget(
-            SectionHeader("采集与标定", "相机设备、图像目录、配对采集和标定参数"))
 
         camera_row = QHBoxLayout()
         camera_row.setSpacing(6)
         camera_row.addWidget(QLabel("设备"))
         self.camera_combo = QComboBox()
+        self.camera_combo.setMinimumWidth(0)
+        self.camera_combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         camera_row.addWidget(self.camera_combo, 1)
         self.refresh_button = QPushButton("刷新设备")
         self.refresh_button.clicked.connect(self.refresh_cameras)
@@ -769,6 +817,7 @@ class JointCalibrationWindow(QMainWindow):
         self.folder_label = QLabel("图片目录：未选择")
         self.folder_label.setObjectName("mutedText")
         self.folder_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.folder_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         folder_row.addWidget(self.folder_label, 1)
         self.folder_button = QPushButton("选择图片文件夹")
         self.folder_button.clicked.connect(self.choose_folder)
@@ -776,7 +825,7 @@ class JointCalibrationWindow(QMainWindow):
         self.save_button = QPushButton("保存图片 + JSON")
         self.save_button.setObjectName("primaryButton")
         self.save_button.clicked.connect(self.save_frame)
-        folder_row.addWidget(self.save_button)
+        camera_row.addWidget(self.save_button)
         QShortcut(QKeySequence(Qt.Key_Space), self, activated=self.save_frame)
 
         pair_row = QHBoxLayout()
@@ -798,7 +847,7 @@ class JointCalibrationWindow(QMainWindow):
         pair_hint.setWordWrap(True)
         pair_hint.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         pair_hint.setMinimumWidth(0)
-        pair_row.addWidget(pair_hint, 1)
+        pair_row.addStretch(1)
         self.stereo_button = QPushButton("双相机棋盘格外参…")
         self.stereo_button.clicked.connect(self.open_stereo_dialog)
         pair_row.addWidget(self.stereo_button)
@@ -866,34 +915,33 @@ class JointCalibrationWindow(QMainWindow):
         for widget in (self.secondary_gain_label, self.secondary_gain_spin, self.secondary_gain_actual):
             gain_row.addWidget(widget)
             widget.hide()
-        # Keep the controls dense without changing their widgets or signal
-        # connections. The two-column arrangement leaves the preview most of
-        # the vertical space on 720p workstations.
-        control_grid = QGridLayout()
-        control_grid.setContentsMargins(0, 0, 0, 0)
-        control_grid.setHorizontalSpacing(10)
-        control_grid.setVerticalSpacing(5)
-        control_grid.setColumnStretch(0, 1)
-        control_grid.setColumnStretch(1, 1)
-        self.camera_control_grid = control_grid
-        self.camera_control_rows = (
-            camera_row,
-            folder_row,
-            pair_row,
-            calibration_row,
-            intrinsics_row,
-            gain_row,
-        )
-        controls_layout.addLayout(control_grid)
+        controls_layout.addLayout(camera_row)
+        layout.addWidget(controls_panel)
+        self.camera_tasks = QTabWidget()
+        self.camera_tasks.setObjectName("workbenchTabs")
+        for title, rows in (("采集与配对", (folder_row, pair_row)),
+                            ("内参与棋盘位姿", (calibration_row, intrinsics_row)),
+                            ("图像参数", (gain_row,))):
+            pane = QWidget()
+            pane_layout = QVBoxLayout(pane)
+            pane_layout.setContentsMargins(12, 9, 12, 9)
+            pane_layout.setSpacing(7)
+            for row in rows:
+                pane_layout.addLayout(row)
+            if title == "采集与配对":
+                pane_layout.addWidget(pair_hint)
+            pane_layout.addStretch(1)
+            self.camera_tasks.addTab(pane, title)
+        self.camera_tasks.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
 
         preview_panel = Panel(root, "visualPanel")
-        preview_panel.setMinimumHeight(320)
-        preview_panel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        preview_panel.setMinimumHeight(160)
+        preview_panel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         preview_layout = QVBoxLayout(preview_panel)
         preview_layout.setContentsMargins(12, 10, 12, 12)
         preview_layout.setSpacing(6)
-        preview_layout.addWidget(
-            SectionHeader("相机实时预览", "当前接收帧和可选棋盘位姿叠加"))
+        preview_layout.addWidget(SectionHeader("相机实时预览"))
+        preview_panel.setToolTip("当前接收帧和可选棋盘位姿叠加；预览保持原始图像比例")
 
         self.preview_grid = QGridLayout()
         self.preview_grid.setContentsMargins(0, 0, 0, 0)
@@ -916,8 +964,8 @@ class JointCalibrationWindow(QMainWindow):
         self.video_label.setAlignment(Qt.AlignCenter)
         # Ignore pixmap size hints: incoming frames must not grow the layout.
         self.video_label.setMinimumWidth(0)
-        self.video_label.setFixedHeight(360)
-        self.video_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.video_label.setMinimumHeight(120)
+        self.video_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         primary_video.addWidget(self.video_label, 1)
         self.preview_grid.addLayout(primary_video, 0, 0)
 
@@ -932,8 +980,8 @@ class JointCalibrationWindow(QMainWindow):
         self.secondary_video_label.setObjectName("cameraViewport")
         self.secondary_video_label.setAlignment(Qt.AlignCenter)
         self.secondary_video_label.setMinimumWidth(0)
-        self.secondary_video_label.setFixedHeight(360)
-        self.secondary_video_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.secondary_video_label.setMinimumHeight(120)
+        self.secondary_video_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         secondary_video.addWidget(self.secondary_video_label, 1)
         self.secondary_video_panel = QWidget()
         self.secondary_video_panel.setLayout(secondary_video)
@@ -959,14 +1007,15 @@ class JointCalibrationWindow(QMainWindow):
         self.pose_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.pose_label.setMinimumWidth(0)
         status_layout.addWidget(self.pose_label, 2)
-        self.status_label = QLabel("就绪")
+        self.status_label = QLabel("就绪", status_strip)
         configure_readout(self.status_label)
         self.status_label.setSizePolicy(
             QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.status_label.setMinimumWidth(0)
         self.status_label.setWordWrap(True)
-        status_layout.addWidget(self.status_label, 2)
-        layout.addWidget(controls_panel, 0)
+        # The same status is already visible in the persistent footer and log.
+        self.status_label.hide()
+        layout.addWidget(self.camera_tasks, 0)
         layout.addWidget(status_strip)
         QTimer.singleShot(0, self._apply_camera_controls_layout)
 
@@ -979,13 +1028,14 @@ class JointCalibrationWindow(QMainWindow):
         top_bar = QWidget(shell)
         top_bar.setObjectName("topBar")
         top_layout = QHBoxLayout(top_bar)
-        top_layout.setContentsMargins(20, 10, 20, 10)
+        top_layout.setContentsMargins(16, 7, 16, 7)
         top_layout.setSpacing(14)
         top_title = QLabel("空地感知")
         top_title.setObjectName("topBarTitle")
         top_layout.addWidget(top_title)
         top_subtitle = QLabel("MULTI-SENSOR CALIBRATION WORKBENCH")
         top_subtitle.setObjectName("topBarSubtitle")
+        self.top_subtitle = top_subtitle
         top_layout.addWidget(top_subtitle)
         top_layout.addStretch(1)
         self.camera_chip = StatusChip("Camera", "待连接", top_bar, "camera")
@@ -1004,17 +1054,28 @@ class JointCalibrationWindow(QMainWindow):
 
         sidebar = QWidget(body)
         sidebar.setObjectName("sidebar")
-        sidebar.setFixedWidth(230)
+        self.sidebar = sidebar
+        sidebar.setFixedWidth(188)
         navigation = QVBoxLayout(sidebar)
-        navigation.setContentsMargins(16, 24, 16, 18)
+        navigation.setContentsMargins(10, 18, 10, 14)
         navigation.setSpacing(7)
-        brand = QLabel("WORKSPACE")
+        self.sidebar_toggle_button = QPushButton("收起导航", sidebar)
+        self.sidebar_toggle_button.setObjectName("sidebarToggle")
+        self.sidebar_toggle_button.setMinimumHeight(32)
+        self.sidebar_toggle_button.setCheckable(True)
+        self.sidebar_toggle_button.setCursor(Qt.PointingHandCursor)
+        self.sidebar_toggle_button.setIconSize(QSize(20, 20))
+        self.sidebar_toggle_button.clicked.connect(self.toggle_sidebar)
+        navigation.addWidget(self.sidebar_toggle_button)
+        brand = QLabel("PERCEPTION LAB")
         brand.setObjectName("brandTitle")
         navigation.addWidget(brand)
+        self.sidebar_brand = brand
         brand_subtitle = QLabel("联合标定与调试系统")
         brand_subtitle.setObjectName("brandSubtitle")
         navigation.addWidget(brand_subtitle)
-        navigation.addSpacing(24)
+        self.sidebar_subtitle = brand_subtitle
+        navigation.addSpacing(12)
         self.page_buttons = []
         for index, name in enumerate((
                 "总览", "相机调试", "毫米波雷达", "激光雷达",
@@ -1023,6 +1084,9 @@ class JointCalibrationWindow(QMainWindow):
             button.setObjectName("navButton")
             button.setCheckable(True)
             button.setMinimumHeight(44)
+            button.setToolTip(name)
+            button.setIcon(navigation_icon(index))
+            button.setIconSize(QSize(20, 20))
             button.clicked.connect(lambda _checked, page=index: self.show_page(page))
             navigation.addWidget(button)
             self.page_buttons.append(button)
@@ -1030,26 +1094,28 @@ class JointCalibrationWindow(QMainWindow):
         system_label = QLabel("SYSTEM  /  v1.0")
         system_label.setObjectName("mutedText")
         navigation.addWidget(system_label)
+        self.sidebar_footer = system_label
         body_layout.addWidget(sidebar)
 
         content = QWidget(body)
         content_layout = QVBoxLayout(content)
-        content_layout.setContentsMargins(24, 20, 24, 22)
-        content_layout.setSpacing(14)
+        content_layout.setContentsMargins(16, 12, 16, 12)
+        content_layout.setSpacing(10)
         header = QHBoxLayout()
         heading = QVBoxLayout()
         heading.setSpacing(3)
         self.page_kicker = QLabel("WORKSPACE / SENSOR CONTROL")
         self.page_kicker.setObjectName("pageKicker")
-        heading.addWidget(self.page_kicker)
+        self.page_kicker.hide()
         self.page_title = QLabel()
         self.page_title.setObjectName("pageTitle")
         self.page_subtitle = QLabel()
         self.page_subtitle.setObjectName("pageSubtitle")
+        self.page_subtitle.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.page_subtitle.setMinimumWidth(0)
         heading.addWidget(self.page_title)
         heading.addWidget(self.page_subtitle)
-        header.addLayout(heading)
-        header.addStretch(1)
+        header.addLayout(heading, 1)
         self.system_status = QLabel("系统就绪")
         self.system_status.setObjectName("statusBadge")
         self.system_status.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
@@ -1089,9 +1155,11 @@ class JointCalibrationWindow(QMainWindow):
         bottom_layout.setSpacing(12)
         self.footer_status = QLabel("系统就绪")
         self.footer_status.setObjectName("mutedText")
+        self.footer_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         bottom_layout.addWidget(self.footer_status, 1)
         footer_context = QLabel("ROS 2  /  MVS  /  Hesai SDK  /  FAST-Calib")
         footer_context.setObjectName("mutedText")
+        self.footer_context = footer_context
         bottom_layout.addWidget(footer_context, 0, Qt.AlignRight)
         shell_layout.addWidget(bottom_bar)
         self.setCentralWidget(shell)
@@ -1102,10 +1170,13 @@ class JointCalibrationWindow(QMainWindow):
         self.lidar_page.controller.status.connect(self.on_lidar_status)
         self.lidar_page.controller.active_changed.connect(
             lambda _active: self.update_sensor_statuses())
+        self.lidar_page.presentation_changed.connect(self.update_sensor_statuses)
         self.cam_lidar_page.status.connect(self.set_status)
         self.cam_lidar_page.camera_frame.connect(self.overview_page.set_camera_frame)
+        self.cam_lidar_page.devices_enumerated.connect(self.set_camera_devices)
         self.cam_lidar_page.active_changed.connect(
             lambda _active: self.update_sensor_statuses())
+        self.cam_lidar_page.presentation_changed.connect(self.update_sensor_statuses)
 
         self.radar_page.connect_button.clicked.connect(self.toggle_radar)
         self.radar_page.reacquire_button.clicked.connect(self.reacquire_radar_target)
@@ -1164,7 +1235,9 @@ class JointCalibrationWindow(QMainWindow):
         text = str(message or "")
         error_markers = (
             "异常退出", "启动失败", "退出码", "进程崩溃", "无法使用",
-            "不支持", "致命",
+            "不支持", "致命", "采集已退出", "设备 IP 无效", "本机 IP 无效",
+            "UDP 端口必须", "点云源端口必须", "请指定此雷达对应的角度校正文件",
+            "驱动尚未编译",
         )
         warning_markers = (
             "不可用", "未构建", "不存在", "未检测到", "不可达", "失败",
@@ -1181,39 +1254,52 @@ class JointCalibrationWindow(QMainWindow):
         if any(marker in text for marker in active_markers):
             return "online"
         return "neutral"
+
+    def toggle_sidebar(self):
+        """Give the current and subsequent pages the released navigation space."""
+        self._sidebar_collapsed_override = not self._sidebar_collapsed
+        self._apply_camera_controls_layout()
+
     def _apply_camera_controls_layout(self):
-        """Use one control column when the camera page viewport is narrow."""
-        if not hasattr(self, "camera_control_grid"):
+        """Adapt chrome without changing device state or frame-driven sizing."""
+        if not hasattr(self, "sidebar"):
             return
+        compact = (self.width() < 1180 if self._sidebar_collapsed_override is None
+                   else self._sidebar_collapsed_override)
+        self._sidebar_collapsed = compact
+        sidebar_width = 64 if compact else 188
+        sidebar_width_changed = self.sidebar.width() != sidebar_width
+        self.sidebar.setFixedWidth(sidebar_width)
+        action = "展开导航" if compact else "收起导航"
+        self.sidebar_toggle_button.setText("" if compact else action)
+        self.sidebar_toggle_button.setIcon(self._sidebar_icons[compact])
+        self.sidebar_toggle_button.setChecked(compact)
+        self.sidebar_toggle_button.setToolTip(action)
+        self.sidebar_toggle_button.setAccessibleName(action)
+        for label in (self.sidebar_brand, self.sidebar_subtitle, self.sidebar_footer):
+            label.setVisible(not compact)
+        for button, name in zip(self.page_buttons, (
+                "总览", "相机调试", "毫米波雷达", "激光雷达", "FAST-Calib标定")):
+            button.setText("" if compact else name)
+        self.top_subtitle.setVisible(self.width() >= 1300)
+        self.footer_context.setVisible(self.width() >= 1100)
+        if sidebar_width_changed:
+            # Sidebar resizing changes the page viewport without a main-window
+            # resize event. Re-evaluate camera breakpoints after Qt lays it out.
+            QTimer.singleShot(0, self._apply_camera_controls_layout)
+        # Reserve the scrollbar gutter so adding a vertical second preview
+        # cannot bounce the breakpoint between side-by-side and stacked.
         camera_scroll = self.pages.widget(PAGE_CAMERA)
-        if camera_scroll is None:
-            return
-        available = camera_scroll.viewport().width()
-        if available <= 0:
-            return
-        compact = available < 820
-        if getattr(self, "_camera_controls_compact", None) == compact:
-            return
-        self._camera_controls_compact = compact
-
-        grid = self.camera_control_grid
-        while grid.count():
-            grid.takeAt(0)
-        grid.setColumnStretch(0, 1)
-        grid.setColumnStretch(1, 0 if compact else 1)
-
-        if compact:
-            for row, item in enumerate(self.camera_control_rows):
-                grid.addLayout(item, row, 0, 1, 2)
-        else:
-            camera_row, folder_row, pair_row, calibration_row, intrinsics_row, gain_row = (
-                self.camera_control_rows)
-            grid.addLayout(camera_row, 0, 0)
-            grid.addLayout(folder_row, 0, 1)
-            grid.addLayout(pair_row, 1, 0, 1, 2)
-            grid.addLayout(calibration_row, 2, 0)
-            grid.addLayout(intrinsics_row, 2, 1)
-            grid.addLayout(gain_row, 3, 0, 1, 2)
+        available = camera_scroll.width() - camera_scroll.verticalScrollBar().sizeHint().width()
+        stacked = available < 720
+        if getattr(self, "_camera_previews_stacked", None) != stacked:
+            self._camera_previews_stacked = stacked
+            self.preview_grid.removeWidget(self.secondary_video_panel)
+            self.preview_grid.addWidget(self.secondary_video_panel,
+                                        1 if stacked else 0, 0 if stacked else 1)
+        dual = not self.secondary_video_panel.isHidden()
+        self.preview_grid.setRowStretch(1, 1 if stacked and dual else 0)
+        self.preview_grid.setColumnStretch(1, 1 if dual and not stacked else 0)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -1226,14 +1312,25 @@ class JointCalibrationWindow(QMainWindow):
         if not hasattr(self, "overview_page"):
             return
 
-        if self.camera is not None or self.secondary_camera is not None or any(
-                worker.active for worker in self.preview_workers.values()):
-            camera_value, camera_detail, camera_state = "在线", "MVS 正在取帧", "online"
+        camera_serials = self.overview_page._connected_serials()
+        if camera_serials:
+            camera_value, camera_detail, camera_state = (
+                "已连接", f"已连接 {len(camera_serials)} 台相机；实时帧状态见六路预览", "online")
+        elif self.preview_workers or self._stopping_preview_workers:
+            camera_value, camera_detail, camera_state = (
+                "连接处理中", "相机正在连接或断开，请稍候", "warning")
+        elif self.camera_enumeration_error:
+            camera_value, camera_detail, camera_state = (
+                "枚举失败", self.camera_enumeration_error, "warning")
         elif self.sdk is not None:
-            camera_value, camera_detail, camera_state = "待连接", "MVS SDK 已加载", "neutral"
+            camera_value, camera_detail, camera_state = (
+                "待连接" if self.cameras else "未检测到",
+                f"本次枚举发现 {len(unique_camera_serials(self.cameras))} 台相机；可在相机工作台刷新",
+                "neutral")
         else:
             camera_value, camera_detail, camera_state = "不可用", "MVS SDK 未加载", "offline"
         self.camera_chip.set_state(camera_value, camera_state)
+        self.camera_chip.setToolTip(camera_detail)
         self.overview_page.set_sensor_state(
             "camera", camera_value, camera_detail, camera_state)
 
@@ -1263,11 +1360,31 @@ class JointCalibrationWindow(QMainWindow):
         self.overview_page.set_sensor_state(
             "radar", radar_value, radar_detail, radar_state)
 
-        if self.lidar_page.controller.active:
-            lidar_value, lidar_detail, lidar_state = "在线", "AT128 正在采集", "online"
-        else:
-            lidar_value, lidar_detail, lidar_state = "未启动", "等待本机采集进程", "neutral"
+        # Running a worker is not proof of receiving data. Follow the same
+        # stream presentation as the page, including first-frame wait, errors,
+        # FAST-Calib ownership and playback (which must not masquerade as live).
+        lidar = self.lidar_page
+        fast = self.cam_lidar_page
+        source, view, detail = "LIVE", lidar.view, lidar.state.toolTip()
+        if lidar._playback_active:
+            source = "PLAYBACK"
+        elif fast.lidar_active or fast.lidar_controller.active:
+            source, view, detail = "FAST-Calib", fast.lidar_view, fast.lidar_status.toolTip()
+        elif not (lidar._active or lidar.controller.active) and fast.lidar_view.stream_state == "error":
+            source, view, detail = "FAST-Calib", fast.lidar_view, fast.lidar_status.toolTip()
+        stream_state = view.stream_state
+        lidar_value, lidar_state = {
+            "online": ("在线", "online"), "waiting": ("等待数据", "warning"),
+            "stale": ("数据中断", "warning"), "error": ("采集异常", "error"),
+            "offline": ("未启动", "neutral"),
+        }[stream_state]
+        if source == "PLAYBACK":
+            lidar_value = "回放中" if stream_state == "online" else "回放等待"
+        elif source == "FAST-Calib" and stream_state == "online":
+            lidar_value = "标定预览"
+        lidar_detail = f"{source} · {detail or lidar_value}"
         self.lidar_chip.set_state(lidar_value, lidar_state)
+        self.lidar_chip.setToolTip(lidar_detail)
         self.overview_page.set_sensor_state(
             "lidar", lidar_value, lidar_detail, lidar_state)
 
@@ -1288,15 +1405,16 @@ class JointCalibrationWindow(QMainWindow):
 
     def show_page(self, index):
         self.pages.setCurrentIndex(index)
+        QTimer.singleShot(0, self._apply_camera_controls_layout)
         titles = (
             "系统总览", "相机标定与采集", "ARS548 毫米波雷达",
             "激光雷达", "FAST-Calib标定")
         subtitles = (
-            "设备在线状态、工作链路与传感器入口",
+            "六路相机同屏预览 · 双击画面进入相机工作台",
             "海康相机连接、图像采集、内参与双目外参标定",
             "角反检测、参考点管理与雷达到联合坐标系外参求解",
             "禾赛 AT128 点云采集、预览与设备端进程控制",
-            "cam1 实时画面、AT128P 点云观测、ROI 检查和 FAST-Calib 外参求解",
+            "所选相机实时画面、AT128P 点云观测、ROI 检查和 FAST-Calib 外参求解",
         )
         self.page_title.setText(titles[index])
         self.page_subtitle.setText(subtitles[index])
@@ -1820,6 +1938,13 @@ class JointCalibrationWindow(QMainWindow):
         if row < 0:
             self.set_status("请先在点位表中选择一行")
             return
+        record = self.radar_records[row]
+        answer = QMessageBox.question(
+            self, "删除雷达点位", f"删除点位 {record['point_id']}？\n"
+            "此操作将更新当前点位文件，不会删除原始传感器数据。",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
         removed = self.radar_records.pop(row)
         self.rewrite_radar_points()
         self.refresh_radar_table()
@@ -1836,6 +1961,16 @@ class JointCalibrationWindow(QMainWindow):
             self.show_radar_problem("参考坐标系不能为空")
             return
         values = [spin.value() for spin in self.radar_page.reference_spins]
+        previous = ", ".join(f"{record.get('reference_' + axis + '_m', 0):.4f}" for axis in "xyz")
+        updated = ", ".join(f"{value:.4f}" for value in values)
+        answer = QMessageBox.question(
+            self, "确认更新参考坐标", f"点位：{record['point_id']}\n"
+            f"原值：{record.get('reference_frame', '')} · ({previous}) m\n"
+            f"新值：{frame} · ({updated}) m\n"
+            "使用采点面板中的参考值覆盖当前点位，并清除该点残差？",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
         record.update({
             "reference_frame": frame,
             "reference_x_m": values[0],
@@ -1985,27 +2120,41 @@ class JointCalibrationWindow(QMainWindow):
         self.calibrate_button.setEnabled(self.output_dir is not None and not busy)
         self.update_sensor_statuses()
 
+    def set_camera_devices(self, cameras):
+        """Use the latest successful enumeration, including FAST-Calib refreshes.
+
+        Replace, do not merge snapshots: a disappeared camera must not be
+        resurrected by an older page's cache. Open owners retain their identity.
+        """
+        current_serial = self.selected["serial"] if self.selected else self.camera_combo.currentData()
+        self.cameras = list(cameras)
+        self.camera_enumeration_error = ""
+        self.camera_combo.clear()
+        seen = set()
+        for entry in self.cameras:
+            if entry["serial"] in seen:
+                continue
+            seen.add(entry["serial"])
+            self.camera_combo.addItem(f"{entry['model']}  {entry['serial']}  {entry['ip']}", entry["serial"])
+        if current_serial:
+            index = self.camera_combo.findData(current_serial)
+            if index >= 0:
+                self.camera_combo.setCurrentIndex(index)
+        self.update_controls()
+
     def refresh_cameras(self):
         if self.sdk is None:
             return
         try:
-            current_serial = self.selected["serial"] if self.selected else self.camera_combo.currentData()
-            self.cameras = enumerate_cameras(self.sdk)
-            self.camera_combo.clear()
-            seen = set()
-            for entry in self.cameras:
-                if entry["serial"] in seen:
-                    continue
-                seen.add(entry["serial"])
-                self.camera_combo.addItem(f"{entry['model']}  {entry['serial']}  {entry['ip']}", entry["serial"])
-            if current_serial:
-                index = self.camera_combo.findData(current_serial)
-                if index >= 0:
-                    self.camera_combo.setCurrentIndex(index)
+            self.set_camera_devices(enumerate_cameras(self.sdk))
+            seen = unique_camera_serials(self.cameras)
             self.set_status(f"发现 {len(seen)} 台相机")
             if self.camera is not None and self.pair_toggle.isChecked() and self.secondary_camera is None:
                 self.enable_dual_preview()
         except (RuntimeError, OSError) as exc:
+            self.cameras = []
+            self.camera_combo.clear()
+            self.camera_enumeration_error = str(exc)
             self.set_status(f"枚举相机失败：{exc}")
         self.update_controls()
 
@@ -2369,6 +2518,7 @@ class JointCalibrationWindow(QMainWindow):
         self.secondary_video_panel.setVisible(enabled)
         for widget in (self.secondary_gain_label, self.secondary_gain_spin, self.secondary_gain_actual):
             widget.setVisible(enabled)
+        self._apply_camera_controls_layout()
         if not enabled:
             self.secondary_video_label.clear()
 
@@ -2679,9 +2829,11 @@ class JointCalibrationWindow(QMainWindow):
     def update_directory_label(self):
         if self.output_dir is None:
             self.folder_label.setText("图片目录：未选择")
+            self.folder_label.setToolTip("")
             return
         if self.selected is None:
             self.folder_label.setText(f"图片目录根路径：{capture_root(self.output_dir)}")
+            self.folder_label.setToolTip(self.folder_label.text())
             return
         kind = "outside" if self.pair_toggle.isChecked() else "inside"
         try:
@@ -2689,6 +2841,7 @@ class JointCalibrationWindow(QMainWindow):
             self.folder_label.setText(f"图片保存目录：{folder}")
         except RuntimeError as exc:
             self.folder_label.setText(str(exc))
+        self.folder_label.setToolTip(self.folder_label.text())
 
     def intrinsic_directory(self):
         if self.output_dir is None or self.selected is None:
@@ -2989,6 +3142,8 @@ def main():
     args = parser.parse_args()
     if args.square_mm <= 0:
         parser.error("--square-mm must be positive")
+    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
+    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
     app = QApplication(sys.argv[:1])
     apply_theme(app)
     window = JointCalibrationWindow(args)

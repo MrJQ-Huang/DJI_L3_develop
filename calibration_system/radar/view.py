@@ -13,6 +13,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from calibration_system.core.theme import COLORS
 from calibration_system.lidar.view import PointCloudView
 
 
@@ -23,7 +24,7 @@ class RadarPointCloudView(PointCloudView):
         super().__init__(parent)
         self.detection = None
         self.set_source_label("RADAR", "continental")
-        self.setMinimumSize(420, 360)
+        self.setMinimumSize(230, 220)
 
     def set_detection(self, detection):
         """Compatibility hook for the existing radar page lifecycle."""
@@ -50,13 +51,13 @@ class _RangeTrend(QWidget):
     def paintEvent(self, _event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        painter.fillRect(self.rect(), QColor("#081820"))
+        painter.fillRect(self.rect(), QColor(COLORS["canvas"]))
         bounds = self.rect().adjusted(1, 1, -2, -2)
-        painter.setPen(QPen(QColor("#1F4654"), 1))
+        painter.setPen(QPen(QColor(COLORS["plot_outline"]), 1))
         painter.drawRect(bounds)
         plot = QRectF(34, 12, max(1, self.width() - 46),
                       max(1, self.height() - 30))
-        painter.setPen(QPen(QColor("#173640"), 1))
+        painter.setPen(QPen(QColor(COLORS["plot_grid"]), 1))
         for index in range(1, 4):
             y = plot.top() + plot.height() * index / 4.0
             painter.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
@@ -67,7 +68,7 @@ class _RangeTrend(QWidget):
         else:
             values = list(self.history)
         if not values:
-            painter.setPen(QColor("#6D909B"))
+            painter.setPen(QColor(COLORS["canvas_text"]))
             painter.drawText(plot, Qt.AlignCenter, "暂无真实距离历史")
             return
         low = min(values)
@@ -84,7 +85,7 @@ class _RangeTrend(QWidget):
         def y_for(value):
             return plot.bottom() - (value - low) / (high - low) * plot.height()
 
-        painter.setPen(QColor("#7598A4"))
+        painter.setPen(QColor(COLORS["canvas_text"]))
         font = QFont(self.font())
         font.setPointSize(8)
         painter.setFont(font)
@@ -94,10 +95,10 @@ class _RangeTrend(QWidget):
                          Qt.AlignRight | Qt.AlignBottom, f"{low:.1f}")
 
         if self.expected > 0.0 and self.tolerance > 0.0:
-            painter.setPen(QPen(QColor("#9E7C38"), 1, Qt.DashLine))
+            painter.setPen(QPen(QColor(COLORS["warning"]), 1, Qt.DashLine))
             painter.drawLine(QPointF(plot.left(), y_for(self.expected)),
                              QPointF(plot.right(), y_for(self.expected)))
-            painter.setPen(QColor("#B9954A"))
+            painter.setPen(QColor(COLORS["warning"]))
             painter.drawText(QRectF(plot.left() + 4, plot.top(), 110, 16),
                              Qt.AlignLeft | Qt.AlignTop,
                              f"目标 {self.expected:.1f} m")
@@ -109,10 +110,10 @@ class _RangeTrend(QWidget):
                 x = plot.left() if count == 1 else (
                     plot.left() + index * plot.width() / (count - 1))
                 points.append(QPointF(x, y_for(value)))
-            painter.setPen(QPen(QColor("#56D8E8"), 2))
+            painter.setPen(QPen(QColor(COLORS["primary"]), 2))
             for first, second in zip(points, points[1:]):
                 painter.drawLine(first, second)
-            painter.setBrush(QColor("#56D8E8"))
+            painter.setBrush(QColor(COLORS["primary"]))
             painter.setPen(Qt.NoPen)
             for point in points[-min(12, len(points)):]:
                 painter.drawEllipse(point, 2.5, 2.5)
@@ -121,46 +122,9 @@ class _RangeTrend(QWidget):
 class RadarRangePanel(QFrame):
     """Truthful current range readout with a compact real history chart."""
 
-    _STYLE = """
-    QFrame#radarRangePanel {
-        background: #F4FBFE;
-        border: 1px solid #B8D8E5;
-        border-radius: 7px;
-    }
-    QLabel#radarRangeEyebrow {
-        color: #187C9E;
-        font-size: 10px;
-        font-weight: 800;
-        letter-spacing: 1px;
-    }
-    QLabel#radarRangeTitle {
-        color: #163B50;
-        font-size: 15px;
-        font-weight: 800;
-    }
-    QLabel#radarRangeValue {
-        color: #153F53;
-        font-size: 28px;
-        font-weight: 800;
-    }
-    QLabel#radarRangeStatus {
-        color: #AD6D10;
-        font-size: 11px;
-        font-weight: 700;
-    }
-    QLabel#radarRangeStatus[active="true"] {
-        color: #16835E;
-    }
-    QLabel#radarRangeMeta {
-        color: #557687;
-        font-size: 11px;
-    }
-    """
-
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("radarRangePanel")
-        self.setStyleSheet(self._STYLE)
         self.detection = None
         self.expected = 0.0
         self.tolerance = 1.5

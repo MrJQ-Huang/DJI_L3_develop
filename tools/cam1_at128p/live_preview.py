@@ -15,6 +15,7 @@ import numpy as np
 
 from mvs_capture import DEFAULT_MVS, camera_metadata, check, enumerate_cameras, grab_frame, load_sdk, select_camera
 from at128p_driver import AT128PDriver, DEFAULT_START_SCRIPT
+from camera_identity import LEGACY_CAM1_SERIAL, validate_capture_session
 
 
 HERE = Path(__file__).resolve().parent
@@ -35,7 +36,8 @@ def choose_output_directory(initial):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--serial", help="camera serial number")
+    parser.add_argument("--serial", help="camera serial number; paired-record defaults to legacy DB2189859")
+    parser.add_argument("--intrinsics", type=Path, help="matching camera intrinsics, passed to the offline solver window")
     parser.add_argument("--paired-record", action="store_true", help="Space saves one image and a 10-second AT128P bag in a new scene directory")
     parser.add_argument("--auto-start-lidar", action="store_true",
                         help="start AT128P driver if the point-cloud topic is not already live")
@@ -84,7 +86,7 @@ def main():
         from capture_lidar_pair import capture
         pair_status["text"] = "RECORDING: keep board and sensors STILL"
         try:
-            ok = capture(output, snapshot=snapshot_request)
+            ok = capture(output, snapshot=snapshot_request, serial=selected["serial"])
             pair_status["text"] = "SAVED: move board, SPACE for next" if ok else "FAILED: see terminal; SPACE to retry"
         except Exception as exc:
             pair_status["text"] = "FAILED: " + str(exc)
@@ -98,18 +100,18 @@ def main():
     grabbing = False
     original_trigger_mode = None
     try:
+        cameras = enumerate_cameras(sdk)
+        if not cameras:
+            raise RuntimeError("No GigE camera found")
+        selected = select_camera(cameras, args.serial or (LEGACY_CAM1_SERIAL if args.paired_record else None))
+        if args.paired_record:
+            validate_capture_session(output, selected["serial"])
         if args.paired_record and args.auto_start_lidar:
             lidar_driver = AT128PDriver(output, args.lidar_start_script)
             state = lidar_driver.ensure_ready()
             pair_status["text"] = (
                 "READY: LiDAR auto-started; SPACE to record" if state == "started"
                 else "READY: using existing LiDAR driver; SPACE to record")
-        cameras = enumerate_cameras(sdk)
-        if not cameras:
-            raise RuntimeError("No GigE camera found")
-        selected = select_camera(cameras, args.serial)
-        if args.paired_record and selected['serial'] != 'DB2189859':
-            raise RuntimeError('Paired recording currently supports cam1 DB2189859 only')
         print(f"Selected {selected['model']} serial={selected['serial']} "
               f"ip={selected['ip']} host={selected['host_interface_ip']}", flush=True)
         cam = sdk.MvCamera()
@@ -283,9 +285,12 @@ def main():
                     pair_status["text"] = "FAST-Calib window is already open"
                     print("FAST-Calib 求解窗口已经打开。", flush=True)
                 else:
+                    solver_command = ["/usr/bin/python3", str(HERE / "fast_calib_gui.py"),
+                                      "--session", str(output), "--serial", selected["serial"]]
+                    if args.intrinsics:
+                        solver_command.extend(["--intrinsics", str(args.intrinsics.expanduser().resolve())])
                     fast_calib_window = subprocess.Popen(
-                        ["/usr/bin/python3", str(HERE / "fast_calib_gui.py"),
-                         "--session", str(output)],
+                        solver_command,
                         start_new_session=True,
                     )
                     pair_status["text"] = "FAST-Calib window opened; capture remains available"

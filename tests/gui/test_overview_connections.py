@@ -48,6 +48,57 @@ class OverviewConnectionsTest(unittest.TestCase):
             connect.assert_called_once()
             self.assertEqual(self.window.camera_combo.currentData(), 'DB2189859')
 
+    def test_camera_chip_includes_fast_calib_owner_without_claiming_live_frames(self):
+        self.window.sdk = Mock()
+        self.window.cam_lidar_page.camera = Mock()
+        self.window.cam_lidar_page.camera_selected = self.cam1
+        self.window.update_sensor_statuses()
+        self.assertEqual(self.window.camera_chip.value.text(), '已连接')
+        self.assertIn('实时帧状态见六路预览', self.window.camera_chip.toolTip())
+        self.assertEqual(self.window.overview_page.camera_matrix.summary.text(), '1 / 6 已连接')
+        self.window.cam_lidar_page.camera = None
+        self.window.update_sensor_statuses()
+        self.assertEqual(self.window.camera_chip.value.text(), '未检测到')
+
+    def test_fast_calib_enumeration_replaces_shared_snapshot_without_opening_cameras(self):
+        self.window.sdk = Mock()
+        first = dict(self.cam1, ip='192.168.1.213')
+        second = dict(self.cam2, ip='192.168.1.214')
+        with patch.object(self.window, 'connect_camera') as connect, \
+                patch.object(self.window, 'enable_dual_preview') as dual:
+            self.window.cam_lidar_page.devices_enumerated.emit([first, second, first])
+            self.assertEqual(self.window.camera_combo.count(), 2)
+            self.assertTrue(self.window.overview_page.camera_matrix.slots[0].connection_button.isEnabled())
+            self.window.cam_lidar_page.devices_enumerated.emit([second])
+            self.assertEqual(self.window.camera_combo.count(), 1)
+            self.assertEqual(self.window.camera_combo.currentData(), self.cam2['serial'])
+            self.assertEqual(self.window.overview_page.camera_matrix.slots[0].state.value.text(), '未检测到')
+            self.window.cam_lidar_page.devices_enumerated.emit([])
+            self.assertEqual(self.window.camera_combo.count(), 0)
+            self.assertFalse(self.window.cameras)
+            connect.assert_not_called()
+            dual.assert_not_called()
+
+    def test_failed_enumeration_drops_old_snapshot_and_preserves_open_owner(self):
+        self.window.sdk = Mock()
+        self.window.cameras = [self.cam1, self.cam2]
+        self.window.camera = Mock()
+        self.window.selected = self.cam1
+        with patch('calibration_system.ui.main_window.enumerate_cameras',
+                   side_effect=RuntimeError('test transport failure')):
+            self.window.refresh_cameras()
+        self.assertFalse(self.window.cameras)
+        self.assertEqual(self.window.camera_combo.count(), 0)
+        self.assertIn('test transport failure', self.window.camera_enumeration_error)
+        slots = self.window.overview_page.camera_matrix.slots
+        self.assertEqual(slots[0].connection_button.text(), '断开')
+        self.assertTrue(slots[0].connection_button.isEnabled())
+        self.assertEqual(slots[1].state.value.text(), '枚举失败')
+        self.assertFalse(slots[1].connection_button.isEnabled())
+        self.window.set_camera_devices([dict(self.cam2, ip='192.168.1.214')])
+        self.assertFalse(self.window.camera_enumeration_error)
+        self.assertEqual(slots[1].state.value.text(), '待连接')
+
     def test_global_enable_starts_missing_devices_and_can_cancel_queue(self):
         self.window.cameras = [self.cam2, self.cam1]
         self.window.camera = Mock()
@@ -101,7 +152,7 @@ class OverviewConnectionsTest(unittest.TestCase):
         self.window.overview_page._refresh_camera_slots()
         slot = self.window.overview_page.camera_matrix.slots[2]
         self.assertEqual(slot.serial, serial)
-        self.assertIn('192.168.1.212', slot.identity.toolTip())
+        self.assertIn('192.168.1.212', slot.preview.toolTip())
         self.assertTrue(slot.connection_button.isEnabled())
         with patch.object(self.window, 'connect_camera') as connect:
             slot.connection_button.click()
@@ -151,7 +202,7 @@ class OverviewConnectionsTest(unittest.TestCase):
                 self.window.overview_page.set_camera_frame(serial, frame)
         self.window.overview_page._refresh_camera_slots()
         for index, slot in enumerate(self.window.overview_page.camera_matrix.slots):
-            self.assertEqual(slot.serial_label.text(), slot.serial)
+            self.assertIn(slot.serial, slot.index_label.toolTip())
             self.assertEqual(slot.preview.image.pixelColor(1, 1).red(), (index + 1) * 30)
         self.window.start_preview_camera('SERIAL7')
         self.assertNotIn('SERIAL7', self.window.preview_workers)

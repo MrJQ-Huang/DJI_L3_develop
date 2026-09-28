@@ -1,29 +1,43 @@
-# cam1–AT128P 联合采集与 FAST-Calib 外参标定
+# 相机–AT128P 联合采集与 FAST-Calib 外参标定
 
-该目录封装已在本机跑通的 `cam1 (DB2189859) → AT128P` 静态多姿态采集、板面 ROI
-提取和 HKU-MARS FAST-Calib 离线求解流程。原始照片和 rosbag 不进入 Git。
+该目录由已验证的 `cam1 (DB2189859) → AT128P` 流程扩展为可选择相机的静态多姿态采集、
+板面 ROI 提取和 HKU-MARS FAST-Calib 离线求解。目录名及历史 cam1 数据路径保留兼容，
+不再表示 GUI 只能使用 cam1。原始照片和 rosbag 不进入 Git。
 
 ## 坐标方向和输出
 
 结果 `multi/extrinsics.json` 中：
 
 ```text
-p_cam1_optical = R * p_at128p_lidar + t
+p_camera_optical = R * p_at128p_lidar + t
 ```
 
 同时保存 `T_camera_from_lidar` 与逆矩阵 `T_lidar_from_camera`，平移单位为米。程序不会自动
 发布 TF、修改驱动或写入设备配置。
+结果写入真实 `camera_serial` 与 `target_frame`：历史 `DB2189859` 保留 `cam1_optical_frame`，
+其他设备使用 `camera_<serial>_optical_frame`，不把第二台相机伪标成 cam1。
 
-## 固定设备与标定板
+## 设备选择与历史基线
 
-- cam1：Hikrobot `MV-CS023-10GC`，序列号 `DB2189859`，1920×1200。
+- 已实测的历史 cam1：Hikrobot `MV-CS023-10GC`，序列号 `DB2189859`，1920×1200。
+- GUI 中在设备下拉框选择目标相机；预览、配对采集、ROI 与求解均使用该序列号。
+  未发现设备时，不会自动回退到 cam1。配对采集或求解任务运行时锁定设备选择。
 - AT128P：历史配置 IP `192.168.1.202`，主机 IP `192.168.1.88`。
-- 相机内参默认使用仓库中的
-  `data/camera/cam1_parm_inside_DB2189859/calibration_20260918_111338/intrinsics.json`。
+- GUI 按内参 JSON 中的 `camera_serial` 匹配归档文件；无匹配时留空并要求手动选择。
+  切换相机不能沿用另一台相机的内参。离线无设备时，可手动选择对应内参和会话。
+- 仅为兼容旧命令，runner 未传 `--intrinsics` 时仍使用历史 cam1 内参；其他相机必须
+  显式传入匹配文件。独立求解 GUI 不默认使用 cam1 内参。
 - 板：1400×1000 mm；ArUco `DICT_6X6_250`，ID 1/2/3/4；标记边长 0.2 m；
   标记中心距 1.1×0.7 m；孔径 0.24 m；孔中心距 0.5×0.4 m。
 
 镜头、对焦、ROI、相机或雷达安装位置改变后，旧外参不能继续使用。
+会话内各组的 `image.json` / `capture_result.json`、所选序列号与内参必须一致；混合不同
+相机会话、已知身份冲突、型号/分辨率或 ROI/binning/decimation 冲突会拒绝采集追加或求解。
+求解逐张核对实际图像尺寸，标定数值算法与单位不变。
+
+缺少身份信息的历史数据默认拒绝，不从目录名推测。确已人工核实来源时，只有命令行可用
+`--serial <序列号> --allow-legacy-identity` 显式确认缺失字段；输出会标记
+`identity_verified: false` 并写明缺失项。该开关不能覆盖已记录的身份冲突，GUI 不自动启用。
 
 ## 首次安装
 
@@ -60,10 +74,21 @@ export AT128P_START_SCRIPT=/实际路径/lidar_radar_drive_ubuntu22.04/scripts/s
 
 ## 上位机操作
 
-双击桌面 `cam1_AT128P一键采集.sh`，或运行：
+推荐从主 GUI 的 FAST-Calib 页选择设备。以下历史桌面入口默认 cam1，为兼容保留：
+双击 `cam1_AT128P一键采集.sh`，或运行：
 
 ```bash
 bash tools/cam1_at128p/preview_lidar_pair.sh
+```
+
+其他相机从主 GUI 选择，或显式传入（下例使用已归档的第二台相机内参）：
+
+```bash
+source /opt/ros/humble/setup.bash
+/usr/bin/python3 tools/cam1_at128p/live_preview.py \
+  --serial DB2189878 --paired-record --auto-start-lidar \
+  --intrinsics data/camera/cam2_parm_inside_DB2189878/calibration_20260918_103029/intrinsics.json \
+  --output-dir /data/camera_DB2189878_session
 ```
 
 1. 选择本轮新的会话目录，例如 `session_03`。
@@ -91,7 +116,7 @@ scene_时间戳/
 
 ## FAST-Calib 求解窗口
 
-1. 核对会话目录、cam1 的 `intrinsics.json` 和 ROI 辅助目录。
+1. 核对会话目录、所选相机的 `intrinsics.json` 和 ROI 辅助目录；不要跨相机复用会话。
 2. 新会话先点“生成/刷新板面 ROI”。
 3. 检查 ROI 目录每组的 `planes.png` 与 `holes.png`。自动流程沿用已验证数据的
    `plane1` 规则；图中若不是标定板，不能继续求解。
@@ -123,6 +148,9 @@ scene_时间戳/
 
 ## 命令行复现
 
+下面是历史 cam1 基线示例；其他相机给 runner 和 ROI 提取器都传入 `--serial` 及对应
+`--intrinsics`。也可省略 `--serial`，但会话与内参元数据必须能一致、明确地确定设备身份。
+
 ```bash
 source /opt/ros/humble/setup.bash
 
@@ -141,6 +169,9 @@ OPENBLAS_NUM_THREADS=1 /usr/bin/python3 tools/cam1_at128p/board_roi_extractor.py
 ```
 
 ## 已验证基线
+
+本次可选设备扩展通过身份/几何、参数传递与 GUI 离线回归；尚不代表第二台相机的新一轮
+实物标定验证。以下数值是保留的历史 cam1 结果，不应当作当前选择设备的结果。
 
 对 `session_02` 十组复算：成功提取组为 1、2、4、5、7、10；官方最终使用 4、5、7；
 9、10 留出，其中第 10 组可独立评估。新入口输出矩阵与原官方适配结果逐元素完全一致，

@@ -13,8 +13,10 @@ from pathlib import Path
 import cv2
 import numpy as np
 import yaml
-from rclpy.serialization import deserialize_message
-from sensor_msgs.msg import PointCloud2
+try:
+    from .camera_identity import resolve_camera_identity
+except ImportError:
+    from camera_identity import resolve_camera_identity
 
 
 HERE = Path(__file__).resolve().parent
@@ -94,6 +96,8 @@ def point_dtype(message):
 
 
 def bag_messages(database, expected_topic):
+    from rclpy.serialization import deserialize_message
+    from sensor_msgs.msg import PointCloud2
     uri = "file:" + str(database) + "?mode=ro"
     with sqlite3.connect(uri, uri=True) as connection:
         topics = connection.execute("SELECT id,name,type FROM topics").fetchall()
@@ -215,14 +219,23 @@ def run(args):
                   else session / "calibration_results")
     scenes = scene_directories(session)
     intrinsics_data, matrix, distortion = load_intrinsics(intrinsics)
-    image = cv2.imread(str(scenes[0] / "image.png"))
-    if image is None:
-        raise RuntimeError(f"不能读取 {scenes[0] / 'image.png'}")
+    identity = resolve_camera_identity(
+        scenes, intrinsics_data, getattr(args, "serial", None),
+        getattr(args, "allow_legacy_identity", False))
+    print(f"CAMERA {identity['camera_serial']} -> {identity['target_frame']}", flush=True)
+    for note in identity["identity_notes"]:
+        print("IDENTITY " + note, flush=True)
     expected_size = intrinsics_data.get("image_size")
     if expected_size is None and "image_width" in intrinsics_data and "image_height" in intrinsics_data:
         expected_size = [intrinsics_data["image_width"], intrinsics_data["image_height"]]
-    if expected_size and list(expected_size) != [image.shape[1], image.shape[0]]:
-        raise RuntimeError(f"内参分辨率 {expected_size} 与图像 {image.shape[1]}x{image.shape[0]} 不一致")
+    if not expected_size:
+        raise RuntimeError("内参缺少 image_size 或 image_width/image_height，无法核验采集分辨率")
+    for scene in scenes:
+        image = cv2.imread(str(scene / "image.png"))
+        if image is None:
+            raise RuntimeError(f"不能读取 {scene / 'image.png'}")
+        if expected_size and list(expected_size) != [image.shape[1], image.shape[0]]:
+            raise RuntimeError(f"{scene.name} 内参分辨率 {expected_size} 与图像 {image.shape[1]}x{image.shape[0]} 不一致")
     if not 0 <= args.holdout < len(scenes) - 2:
         raise RuntimeError("验证组数必须保证至少留下 3 个训练场景")
 
@@ -309,7 +322,7 @@ def run(args):
         "status": "FAST_CALIB_COMPLETED",
         "method": "HKU-MARS FAST-Calib official numerical core with ROS 2 offline adapter",
         "upstream_commit": "1018ecfdf9deda51b91a8a11bd11972a0b159008",
-        "source_frame": "at128p_lidar", "target_frame": "cam1_optical_frame",
+        "source_frame": "at128p_lidar", **identity,
         "equation": "p_camera = R @ p_lidar + t", "translation_unit": "m",
         "T_camera_from_lidar": transform.tolist(),
         "T_lidar_from_camera": np.linalg.inv(transform).tolist(),
@@ -339,6 +352,9 @@ def parser():
     item = argparse.ArgumentParser(description=__doc__)
     item.add_argument("--session", type=Path, required=True, help="包含 scene_* 的采集会话目录")
     item.add_argument("--intrinsics", type=Path, default=DEFAULT_INTRINSICS)
+    item.add_argument("--serial", help="预期相机序列号；省略时必须能由会话及内参元数据一致确定")
+    item.add_argument("--allow-legacy-identity", action="store_true",
+                      help="仅配合显式 --serial 人工确认缺失身份的历史数据，不允许覆盖已记录的身份冲突")
     item.add_argument("--roi-source", type=Path, help="含 NN/board.npz 的 calibration_results 目录")
     item.add_argument("--adapter", type=Path, default=DEFAULT_ADAPTER)
     item.add_argument("--output", type=Path, help="必须尚不存在；默认在会话下新建时间戳结果目录")

@@ -1,8 +1,9 @@
-"""cam1 and AT128P FAST-Calib workflow page."""
+"""Selectable-camera and AT128P FAST-Calib workflow page."""
 
 from __future__ import annotations
 
 import os
+import json
 import shlex
 import signal
 from datetime import datetime
@@ -22,10 +23,12 @@ from PyQt5.QtWidgets import (
     QLineEdit,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QSlider,
     QSpinBox,
     QSplitter,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -41,8 +44,10 @@ from calibration_system.camera.hikrobot_capture import (
 )
 from calibration_system.lidar.controller import DRIVER_ROOT, LidarController
 from calibration_system.lidar.view import PointCloudView
-from calibration_system.ui.components import Panel, SectionHeader, SharedLogProxy
+from calibration_system.lidar.presentation import lidar_status_presentation
+from calibration_system.ui.components import Panel, SectionHeader, SharedLogProxy, ViewportLayout
 from calibration_system.ui.shared_logging import LogLevel, LogSource
+from tools.cam1_at128p.camera_identity import validate_capture_session, validate_session_identity
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -53,14 +58,6 @@ DOC_HANDOFF = (
     "cam1_AT128P_FASTCalib_handoff_20260922.md"
 )
 BASELINE_RESULT_DIR = PROJECT_ROOT / "data" / "lidar" / "cam1_at128p_FASTCalib_session02"
-DEFAULT_INTRINSICS = (
-    PROJECT_ROOT / "data" / "camera" / "cam1_parm_inside_DB2189859" /
-    "calibration_20260918_111338" / "intrinsics.json"
-)
-FALLBACK_INTRINSICS = (
-    PROJECT_ROOT / "data" / "camera" / "results" / "DB2189859" /
-    "calibration_20260918_111338" / "intrinsics.json"
-)
 DEFAULT_ADAPTER = TOOL_DIR / "fast_calib_offline"
 DEFAULT_DRIVER_SCRIPT = Path.home() / "lidar_radar_drive_ubuntu22.04" / "scripts" / "start.sh"
 DEFAULT_CORRECTION = (
@@ -70,171 +67,18 @@ DEFAULT_CORRECTION = (
 
 
 class Cam1At128pCalibPage(QWidget):
-    """Native Qt page for the teammate's cam1-AT128P calibration tools."""
+    """Native Qt workflow; historical tool paths remain backward compatible."""
 
     status = pyqtSignal(str)
     active_changed = pyqtSignal(bool)
     camera_frame = pyqtSignal(str, object)
-
-    _STYLE = """
-    QWidget#camLidarPage {
-        background: #E5F3FA;
-    }
-    QWidget#camLidarPage QLabel#mutedText,
-    QWidget#camLidarPage QLabel#fastCalibHint {
-        color: #55798A;
-        font-size: 12px;
-    }
-    QWidget#camLidarPage QLabel#panelTitle {
-        color: #17384D;
-        font-size: 17px;
-        font-weight: 800;
-    }
-    QFrame#fastCalibHero, QFrame#fastCalibLivePanel,
-    QFrame#fastCalibConfigPanel,
-    QFrame#fastCalibActionPanel, QFrame#fastCalibStatusPanel,
-    QFrame#fastCalibLogPanel {
-        background: #F7FCFE;
-        border: 1px solid #A8CCDD;
-        border-radius: 8px;
-    }
-    QFrame#fastCalibHero {
-        background: #EFF9FD;
-    }
-        QLabel#fastCalibEyebrow {
-            color: #237EA8;
-            font-size: 11px;
-            font-weight: 800;
-            letter-spacing: 0;
-    }
-    QLabel#fastCalibTitle {
-        color: #123E5A;
-        font-size: 22px;
-        font-weight: 800;
-    }
-    QLabel#fastCalibViewport {
-        background: #09263A;
-        color: #BBD9E7;
-        border: 1px solid #5D98B3;
-        border-radius: 7px;
-        font-size: 14px;
-        font-weight: 700;
-    }
-    QLabel#fastCalibReadout {
-        color: #17384D;
-        background: #EDF8FC;
-        border: 1px solid #A8CCDD;
-        border-radius: 5px;
-        padding: 6px 9px;
-        font-size: 12px;
-        font-weight: 700;
-    }
-    QLabel#fastCalibState {
-        color: #176D93;
-        background: #D6F0FA;
-        border: 1px solid #5CAED0;
-        border-radius: 6px;
-        padding: 6px 10px;
-        font-size: 13px;
-        font-weight: 800;
-    }
-    QLabel#fastCalibState[state="online"] {
-        color: #18835E;
-        background: #DDF3E8;
-        border-color: #5B9E7E;
-    }
-    QLabel#fastCalibState[state="warning"] {
-        color: #9A6513;
-        background: #FFF0CB;
-        border-color: #C29145;
-    }
-    QLabel#fastCalibState[state="error"] {
-        color: #A3424E;
-        background: #FFE0E5;
-        border-color: #C4616B;
-    }
-        QFrame#fastCalibMetricCell {
-            background: #FFFFFF;
-            border: 1px solid #B8D8E5;
-            border-radius: 6px;
-            min-height: 32px;
-        }
-        QLabel#fastCalibMetricLabel {
-            color: #668695;
-            font-size: 9px;
-            font-weight: 800;
-            letter-spacing: 0;
-        }
-        QLabel#fastCalibMetricValue {
-            color: #123E5A;
-            font-size: 14px;
-            font-weight: 800;
-        }
-    QLabel#fastCalibFieldLabel {
-        color: #456B7D;
-        font-size: 12px;
-        font-weight: 800;
-    }
-    QLabel#fastCalibPathState {
-        color: #176D93;
-        font-size: 12px;
-        font-weight: 700;
-    }
-    QLabel#fastCalibPathState[state="good"] {
-        color: #18835E;
-    }
-    QLabel#fastCalibPathState[state="warning"] {
-        color: #9A6513;
-    }
-    QLabel#fastCalibPathState[state="bad"] {
-        color: #A3424E;
-    }
-    QPushButton#fastCalibPrimaryButton {
-        background: #2F9ED0;
-        border: 1px solid #16759F;
-        color: #FFFFFF;
-        border-radius: 6px;
-        font-weight: 800;
-    }
-    QPushButton#fastCalibPrimaryButton:hover {
-        background: #238BB9;
-    }
-    QPushButton#fastCalibDangerButton {
-        background: #FFE0E5;
-        border: 1px solid #C4616B;
-        color: #A3424E;
-        border-radius: 6px;
-        font-weight: 800;
-    }
-    QPushButton#fastCalibDangerButton:hover {
-        background: #FFD0D8;
-    }
-    QPushButton#fastCalibToolButton {
-        background: #F9FDFF;
-        color: #176D93;
-        border: 1px solid #84B5CB;
-        border-radius: 6px;
-        font-weight: 800;
-    }
-    QPushButton#fastCalibToolButton:hover {
-        background: #DDF2FB;
-        border-color: #2F9ED0;
-    }
-    QPlainTextEdit#fastCalibLocalLog {
-        background: #0D2B40;
-        color: #C9E4EF;
-        border: 1px solid #4D88A5;
-        border-radius: 6px;
-        font-family: "DejaVu Sans Mono", "Noto Sans Mono", monospace;
-        font-size: 12px;
-    }
-    """
+    presentation_changed = pyqtSignal()
+    devices_enumerated = pyqtSignal(object)
 
     def __init__(self, parent=None, log_bus=None, initial_session=None):
         super().__init__(parent)
         self.setObjectName("camLidarPage")
-        self.setStyleSheet(self._STYLE)
-        self.setMinimumHeight(1700)
+        self.setMinimumSize(0, 0)
         self.log = SharedLogProxy(log_bus, LogSource.LIDAR) if log_bus else None
         self.preview_process = None
         self.operation_process = None
@@ -248,6 +92,7 @@ class Cam1At128pCalibPage(QWidget):
         self.camera = None
         self.camera_devices = []
         self.camera_selected = None
+        self._selection_serial = None
         self.camera_original_trigger_mode = None
         self.camera_gain_min = 0.0
         self.camera_gain_max = 1.0
@@ -262,13 +107,12 @@ class Cam1At128pCalibPage(QWidget):
 
         default_session = (
             Path(initial_session).expanduser() if initial_session else
-            Path.home() / "cam1_at128p_calibration" /
+            Path.home() / "camera_lidar_calibration" /
             ("session_" + datetime.now().strftime("%Y%m%d_%H%M%S"))
         )
-        intrinsics = DEFAULT_INTRINSICS if DEFAULT_INTRINSICS.is_file() else FALLBACK_INTRINSICS
-
         self.session = QLineEdit(str(default_session))
-        self.intrinsics = QLineEdit(str(intrinsics))
+        self.intrinsics = QLineEdit()
+        self.intrinsics.setPlaceholderText("选择与目标相机序列号匹配的内参 JSON")
         self.roi_source = QLineEdit(str(default_session / "calibration_results"))
         self.adapter = QLineEdit(str(DEFAULT_ADAPTER))
         self.driver_script = QLineEdit(str(DEFAULT_DRIVER_SCRIPT))
@@ -279,13 +123,12 @@ class Cam1At128pCalibPage(QWidget):
         self.holdout.setRange(0, 50)
         self.holdout.setValue(6)
 
-        layout = QVBoxLayout(self)
+        layout = ViewportLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
 
         self._build_hero(layout)
         self._build_workspace(layout)
-        self._build_log(layout)
         self._connect_signals()
         self.refresh_summary()
         self._set_state("neutral", "外参工具就绪")
@@ -295,57 +138,127 @@ class Cam1At128pCalibPage(QWidget):
     def _build_hero(self, parent_layout):
         hero = Panel(self, "fastCalibHero")
         hero_layout = QHBoxLayout(hero)
-        hero_layout.setContentsMargins(14, 11, 14, 11)
-        hero_layout.setSpacing(14)
+        hero_layout.setContentsMargins(10, 4, 10, 4)
+        hero_layout.setSpacing(10)
 
-        title_group = QVBoxLayout()
-        title_group.setContentsMargins(0, 0, 0, 0)
-        title_group.setSpacing(2)
-        eyebrow = QLabel("FAST-CALIB CALIBRATION WORKBENCH")
-        eyebrow.setObjectName("fastCalibEyebrow")
-        title_group.addWidget(eyebrow)
-        title = QLabel("FAST-Calib标定")
-        title.setObjectName("fastCalibTitle")
-        title_group.addWidget(title)
-        detail = QLabel("左侧调 cam1 画面和增益，右侧实时观察 AT128P 点云；下方执行会话采集、ROI 检查和外参求解。")
+        detail = QLabel("相机 × AT128P")
         detail.setObjectName("fastCalibHint")
-        detail.setWordWrap(True)
-        title_group.addWidget(detail)
-        hero_layout.addLayout(title_group, 1)
+        hero_layout.addWidget(detail)
 
         self.state_label = QLabel()
         self.state_label.setObjectName("fastCalibState")
-        hero_layout.addWidget(self.state_label, 0, Qt.AlignTop)
+        self.state_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.state_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self._state_text = ""
+        hero_layout.addWidget(self.state_label, 1)
         parent_layout.addWidget(hero)
 
     def _build_workspace(self, parent_layout):
-        live_splitter = QSplitter(Qt.Horizontal, self)
-        live_splitter.setObjectName("fastCalibLiveWorkspace")
-        live_splitter.setChildrenCollapsible(False)
-        live_splitter.setHandleWidth(8)
-        live_splitter.setMinimumHeight(470)
-        self._build_camera_live_panel(live_splitter)
-        self._build_lidar_live_panel(live_splitter)
-        live_splitter.setStretchFactor(0, 1)
-        live_splitter.setStretchFactor(1, 1)
-        live_splitter.setSizes([720, 720])
-        parent_layout.addWidget(live_splitter, 4)
+        self.workflow_tabs = QTabWidget(self)
+        self.workflow_tabs.setObjectName("workflowTabs")
+        self.workflow_tabs.setDocumentMode(False)
+        self.workflow_tabs.setMinimumSize(0, 0)
+        parent_layout.addWidget(self.workflow_tabs, 1)
 
-        control_splitter = QSplitter(Qt.Vertical, self)
-        control_splitter.setObjectName("fastCalibControlWorkspace")
-        control_splitter.setChildrenCollapsible(False)
-        control_splitter.setHandleWidth(8)
-        control_splitter.setMinimumHeight(840)
-        self._build_config_panel(control_splitter)
-        self._build_action_panel(control_splitter)
-        control_splitter.setStretchFactor(0, 1)
-        control_splitter.setStretchFactor(1, 1)
-        control_splitter.setSizes([440, 400])
-        parent_layout.addWidget(control_splitter, 2)
+        prepare, prepare_layout = self._workflow_stage("01  输入准备")
+        prepare_layout.addWidget(self._build_config_panel(prepare))
+        prepare_layout.addStretch(1)
+
+        observe, observe_layout = self._workflow_stage("02  观测与采集", scrollable=False)
+        live_content = QWidget(observe)
+        live_layout = QVBoxLayout(live_content)
+        live_layout.setContentsMargins(0, 0, 0, 0)
+        self.live_splitter = QSplitter(Qt.Horizontal, observe)
+        self.live_splitter.setObjectName("fastCalibLiveWorkspace")
+        self.live_splitter.setChildrenCollapsible(False)
+        self.live_splitter.setHandleWidth(8)
+        self.camera_live_panel = self._build_camera_live_panel(self.live_splitter)
+        self.lidar_live_panel = self._build_lidar_live_panel(self.live_splitter)
+        self.live_splitter.setStretchFactor(0, 1)
+        self.live_splitter.setStretchFactor(1, 1)
+        self.live_splitter.setSizes([600, 600])
+        self.live_tabs = QTabWidget(observe)
+        self.live_tabs.setDocumentMode(False)
+        self.live_tabs.hide()
+        self._live_compact = False
+        live_layout.addWidget(self.live_splitter, 1)
+        live_layout.addWidget(self.live_tabs, 1)
+        live_scroll = QScrollArea(observe)
+        live_scroll.setFrameShape(QFrame.NoFrame)
+        live_scroll.setWidgetResizable(True)
+        live_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        live_scroll.setWidget(live_content)
+        observe_layout.addWidget(live_scroll, 1)
+        capture = Panel(observe)
+        capture_layout = QHBoxLayout(capture)
+        capture_layout.setContentsMargins(12, 8, 12, 8)
+        self.preview_button = QPushButton("打开配对采集窗口")
+        self.preview_button.setObjectName("fastCalibPrimaryButton")
+        self.preview_stop_button = QPushButton("关闭采集窗口")
+        self.preview_stop_button.setObjectName("fastCalibDangerButton")
+        capture_layout.addWidget(self.preview_button)
+        capture_layout.addWidget(self.preview_stop_button)
+        hint = QLabel("本页用于实时观测；配对采集使用独立窗口，需先停止本页预览。")
+        hint.setObjectName("mutedText")
+        hint.setWordWrap(True)
+        capture_layout.addWidget(hint, 1)
+        observe_layout.addWidget(capture)
+
+        solve, solve_layout = self._workflow_stage("03  ROI 与求解")
+        solve_layout.addWidget(self._build_action_panel(solve))
+        self._build_log(solve_layout)
+        # The first stage documents the real input requirements. Switching stages
+        # is purely a layout change and must never start or stop hardware.
+        self.workflow_tabs.setCurrentIndex(0)
+        QTimer.singleShot(0, self._adapt_live_layout)
+
+    def _workflow_stage(self, title, scrollable=True):
+        content = QWidget()
+        content.setMinimumSize(0, 0)
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(0, 10, 0, 0)
+        layout.setSpacing(10)
+        if scrollable:
+            scroll = QScrollArea(self.workflow_tabs)
+            scroll.setFrameShape(QFrame.NoFrame)
+            scroll.setWidgetResizable(True)
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            scroll.setWidget(content)
+            self.workflow_tabs.addTab(scroll, title)
+        else:
+            self.workflow_tabs.addTab(content, title)
+        return content, layout
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        QTimer.singleShot(0, self._refresh_state_text)
+        self._adapt_live_layout()
+
+    def _adapt_live_layout(self):
+        if not hasattr(self, "live_tabs"):
+            return
+        compact = self.width() < 1120
+        if compact == self._live_compact:
+            return
+        self._live_compact = compact
+        if compact:
+            self.live_tabs.addTab(self.camera_live_panel, "相机画面")
+            self.live_tabs.addTab(self.lidar_live_panel, "AT128P 点云")
+        else:
+            self.live_splitter.addWidget(self.camera_live_panel)
+            self.live_splitter.addWidget(self.lidar_live_panel)
+            # QTabWidget hides its pages during reparenting. QSplitter does not
+            # undo that explicit hidden state, especially while this workflow
+            # is offscreen, so restore both existing widgets explicitly.
+            self.camera_live_panel.show()
+            self.lidar_live_panel.show()
+            self.live_splitter.setSizes([600, 600])
+        self.live_tabs.setVisible(compact)
+        self.live_splitter.setVisible(not compact)
 
     def _build_camera_live_panel(self, parent):
         panel = Panel(parent, "fastCalibLivePanel")
-        panel.setMinimumHeight(420)
+        panel.setMinimumSize(0, 0)
         panel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(12, 10, 12, 12)
@@ -353,8 +266,8 @@ class Cam1At128pCalibPage(QWidget):
 
         header = QHBoxLayout()
         header.setContentsMargins(0, 0, 0, 0)
-        header.addWidget(SectionHeader(
-            "cam1 实时画面", "DB2189859 实时预览与增益调节"))
+        self.camera_header = SectionHeader("相机实时画面", "请选择设备进行预览与配对采集")
+        header.addWidget(self.camera_header)
         header.addStretch(1)
         self.camera_status = QLabel("相机未连接")
         self.camera_status.setObjectName("fastCalibReadout")
@@ -362,19 +275,22 @@ class Cam1At128pCalibPage(QWidget):
         header.addWidget(self.camera_status)
         layout.addLayout(header)
 
-        self.camera_preview = QLabel("等待 cam1 画面")
+        self.camera_preview = QLabel("选择设备后连接相机")
         self.camera_preview.setObjectName("fastCalibViewport")
         self.camera_preview.setAlignment(Qt.AlignCenter)
-        self.camera_preview.setMinimumSize(320, 220)
-        self.camera_preview.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.camera_preview.setMinimumSize(240, 160)
+        self.camera_preview.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
 
         controls = QGridLayout()
         controls.setContentsMargins(0, 0, 0, 0)
         controls.setHorizontalSpacing(8)
         controls.setVerticalSpacing(6)
         self.camera_combo = QComboBox()
+        self.camera_combo.setMinimumWidth(0)
+        self.camera_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.camera_combo.setMinimumContentsLength(12)
         self.camera_refresh_button = QPushButton("刷新")
-        self.camera_connect_button = QPushButton("连接cam1")
+        self.camera_connect_button = QPushButton("连接相机")
         self.camera_connect_button.setObjectName("fastCalibPrimaryButton")
         self.camera_gain_slider = QSlider(Qt.Horizontal)
         self.camera_gain_slider.setEnabled(False)
@@ -401,19 +317,34 @@ class Cam1At128pCalibPage(QWidget):
         controls.addWidget(self.camera_combo, 0, 1, 1, 3)
         controls.addWidget(self.camera_refresh_button, 0, 4)
         controls.addWidget(self.camera_connect_button, 0, 5)
-        controls.addWidget(gain_label, 1, 0)
-        controls.addWidget(self.camera_gain_slider, 1, 1, 1, 2)
-        controls.addWidget(self.camera_gain_spin, 1, 3)
-        controls.addWidget(self.camera_apply_gain_button, 1, 4, 1, 2)
-        controls.addWidget(self.camera_gain_actual, 2, 1, 1, 5)
+        gain_toggle = QPushButton("增益 ▸")
+        gain_toggle.setCheckable(True)
+        controls.addWidget(gain_toggle, 0, 6)
         controls.setColumnStretch(1, 1)
         controls.setColumnStretch(2, 1)
         layout.addLayout(controls)
+        gain_panel = QWidget(panel)
+        gain_controls = QGridLayout(gain_panel)
+        gain_controls.setContentsMargins(0, 0, 0, 0)
+        gain_controls.setHorizontalSpacing(8)
+        gain_controls.setVerticalSpacing(6)
+        gain_controls.addWidget(gain_label, 0, 0)
+        gain_controls.addWidget(self.camera_gain_slider, 0, 1)
+        gain_controls.addWidget(self.camera_gain_spin, 0, 2)
+        gain_controls.addWidget(self.camera_apply_gain_button, 0, 3)
+        gain_controls.addWidget(self.camera_gain_actual, 1, 0, 1, 4)
+        gain_controls.setColumnStretch(1, 1)
+        gain_panel.hide()
+        gain_toggle.toggled.connect(gain_panel.setVisible)
+        gain_toggle.toggled.connect(
+            lambda expanded: gain_toggle.setText("增益 ▾" if expanded else "增益 ▸"))
+        layout.addWidget(gain_panel)
         layout.addWidget(self.camera_preview, 1)
+        return panel
 
     def _build_lidar_live_panel(self, parent):
         panel = Panel(parent, "fastCalibLivePanel")
-        panel.setMinimumHeight(420)
+        panel.setMinimumSize(0, 0)
         panel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(12, 10, 12, 12)
@@ -426,13 +357,14 @@ class Cam1At128pCalibPage(QWidget):
         header.addStretch(1)
         self.lidar_status = QLabel("点云未启动")
         self.lidar_status.setObjectName("fastCalibReadout")
+        self.lidar_status.hide()
         header.addWidget(self.lidar_status)
         layout.addLayout(header)
 
         self.lidar_view = PointCloudView()
         self.lidar_view.setObjectName("pointCloudView")
         self.lidar_view.set_source_label("LIVE", "hesai_lidar")
-        self.lidar_view.setMinimumSize(320, 220)
+        self.lidar_view.setMinimumSize(240, 160)
         self.lidar_view.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
         controls = QGridLayout()
@@ -451,7 +383,7 @@ class Cam1At128pCalibPage(QWidget):
         self.lidar_correction = QLineEdit(str(DEFAULT_CORRECTION))
         self.lidar_correction.setCursorPosition(0)
         for edit in (self.lidar_device_ip, self.lidar_host_ip):
-            edit.setMinimumWidth(116)
+            edit.setMinimumWidth(0)
         self.lidar_choose_correction = QPushButton("校正文件")
         self.lidar_start_button = QPushButton("启动点云")
         self.lidar_start_button.setObjectName("fastCalibPrimaryButton")
@@ -461,6 +393,7 @@ class Cam1At128pCalibPage(QWidget):
         self.lidar_reset_button = QPushButton("重置视角")
         self.lidar_stats = QLabel("等待点云数据")
         self.lidar_stats.setObjectName("fastCalibReadout")
+        self.lidar_stats.hide()
         for button in (
                 self.lidar_choose_correction, self.lidar_start_button,
                 self.lidar_stop_button, self.lidar_reset_button):
@@ -485,34 +418,49 @@ class Cam1At128pCalibPage(QWidget):
         correction_label.setObjectName("fastCalibFieldLabel")
         controls.addWidget(correction_label, 2, 0)
         controls.addWidget(self.lidar_correction, 2, 1, 1, 3)
-        controls.addWidget(self.lidar_choose_correction, 2, 4)
-        controls.addWidget(self.lidar_reset_button, 2, 5)
-        controls.addWidget(self.lidar_start_button, 3, 0, 1, 2)
-        controls.addWidget(self.lidar_stop_button, 3, 2, 1, 2)
-        controls.addWidget(self.lidar_stats, 3, 4, 1, 2)
-        layout.addLayout(controls)
+        # Connection settings live behind an explicit disclosure, keeping the
+        # start/stop buttons and useful point cloud height in the first screen.
+        settings_button = QPushButton("连接参数 ▸")
+        settings_button.setCheckable(True)
+        settings_panel = QWidget(panel)
+        settings_panel.setLayout(controls)
+        settings_panel.hide()
+        settings_button.toggled.connect(settings_panel.setVisible)
+        settings_button.toggled.connect(
+            lambda checked: settings_button.setText("连接参数 ▾" if checked else "连接参数 ▸"))
+        controls.addWidget(self.lidar_choose_correction, 3, 0, 1, 4)
+        toolbar = QHBoxLayout()
+        for button in (self.lidar_start_button, self.lidar_stop_button,
+                       self.lidar_reset_button, settings_button):
+            toolbar.addWidget(button)
+        toolbar.addStretch(1)
+        layout.addLayout(toolbar)
+        layout.addWidget(settings_panel)
+        self.lidar_stats.setWordWrap(True)
+        layout.addWidget(self.lidar_stats)
         layout.addWidget(self.lidar_view, 1)
+        return panel
 
     def _build_config_panel(self, parent):
         config_panel = Panel(parent, "fastCalibConfigPanel")
-        config_panel.setMinimumHeight(420)
+        config_panel.setMinimumSize(0, 0)
         config_layout = QVBoxLayout(config_panel)
         config_layout.setContentsMargins(16, 14, 16, 14)
-        config_layout.setSpacing(13)
+        config_layout.setSpacing(10)
         config_layout.addWidget(
-            SectionHeader("文件与会话", "输入路径与校验状态"))
+            SectionHeader("文件与会话", "先确认采集会话和内参；已有数据可直接进入 ROI 与求解。"))
 
         self.path_states = {}
         self.path_grid = QGridLayout()
         self.path_grid.setContentsMargins(0, 0, 0, 0)
         self.path_grid.setHorizontalSpacing(10)
-        self.path_grid.setVerticalSpacing(12)
+        self.path_grid.setVerticalSpacing(6)
         for edit in (self.session, self.intrinsics, self.roi_source,
                      self.adapter, self.driver_script):
             edit.setMinimumWidth(0)
             edit.setMinimumHeight(36)
         self._add_path_row(0, "会话目录", self.session, "dir", create=True)
-        self._add_path_row(1, "cam1 内参", self.intrinsics, "file")
+        self._add_path_row(1, "相机内参", self.intrinsics, "file")
         self._add_path_row(2, "ROI 目录", self.roi_source, "dir", create=True)
         self._add_path_row(3, "离线适配器", self.adapter, "dir")
         self._add_path_row(4, "AT128P 脚本", self.driver_script, "file")
@@ -523,7 +471,7 @@ class Cam1At128pCalibPage(QWidget):
         self.path_grid.addWidget(self.holdout, 5, 1)
         self.path_grid.setColumnStretch(1, 1)
         for row in range(6):
-            self.path_grid.setRowMinimumHeight(row, 40)
+            self.path_grid.setRowMinimumHeight(row, 36)
         config_layout.addLayout(self.path_grid)
 
         docs_row = QHBoxLayout()
@@ -533,63 +481,61 @@ class Cam1At128pCalibPage(QWidget):
                 ("18组计划", DOC_PLAN),
                 ("交接说明", DOC_HANDOFF),
                 ("工具README", TOOL_DIR / "README.md"),
-                ("基线结果", BASELINE_RESULT_DIR)):
+                ("历史基线", BASELINE_RESULT_DIR)):
             button = QPushButton(text)
             button.setObjectName("fastCalibToolButton")
             button.setMinimumHeight(36)
+            if path == BASELINE_RESULT_DIR:
+                button.setToolTip("历史 cam1 / DB2189859 标定基线，仅供参考，不是当前设备的结果")
             button.clicked.connect(lambda _checked=False, item=path: self._open_path(item))
             docs_row.addWidget(button)
         docs_row.addStretch(1)
         config_layout.addLayout(docs_row)
+        tools_row = QHBoxLayout()
+        self.build_button = QPushButton("编译离线适配器")
+        self.build_button.setObjectName("fastCalibToolButton")
+        tools_row.addWidget(self.build_button)
+        build_hint = QLabel("首次使用或适配器源码更新后编译；不会启动传感器。")
+        build_hint.setObjectName("mutedText")
+        build_hint.setWordWrap(True)
+        tools_row.addWidget(build_hint, 1)
+        config_layout.addLayout(tools_row)
+        return config_panel
 
     def _build_action_panel(self, parent):
         action_panel = Panel(parent, "fastCalibActionPanel")
-        action_panel.setMinimumHeight(375)
+        action_panel.setMinimumSize(0, 0)
         action_layout = QVBoxLayout(action_panel)
         action_layout.setContentsMargins(14, 12, 14, 12)
         action_layout.setSpacing(8)
         action_layout.addWidget(
-            SectionHeader("采集、检查与求解", "采集窗口、ROI 检查和外参求解"))
+            SectionHeader("检查与求解", "生成 ROI 后人工检查 planes.png / holes.png，再检查输入并执行求解。"))
 
-        primary_row = QHBoxLayout()
-        primary_row.setContentsMargins(0, 0, 0, 0)
-        primary_row.setSpacing(7)
-        self.preview_button = QPushButton("打开一键采集窗口")
-        self.preview_button.setObjectName("fastCalibToolButton")
-        self.preview_stop_button = QPushButton("关闭采集窗口")
-        self.preview_stop_button.setObjectName("fastCalibDangerButton")
         self.open_result_button = QPushButton("打开最近结果")
         self.open_result_button.setObjectName("fastCalibToolButton")
-        for button in (
-                self.preview_button, self.preview_stop_button,
-                self.open_result_button):
-            button.setMinimumHeight(34)
-            primary_row.addWidget(button)
-        action_layout.addLayout(primary_row)
 
         operation_grid = QGridLayout()
         operation_grid.setContentsMargins(0, 0, 0, 0)
         operation_grid.setHorizontalSpacing(7)
         operation_grid.setVerticalSpacing(7)
-        self.build_button = QPushButton("编译")
-        self.roi_button = QPushButton("生成ROI")
+        self.roi_button = QPushButton("生成 / 刷新 ROI")
         self.check_button = QPushButton("检查输入")
-        self.solve_button = QPushButton("求解")
-        self.stop_operation_button = QPushButton("停止")
+        self.solve_button = QPushButton("开始外参求解")
+        self.stop_operation_button = QPushButton("停止当前任务")
         self.solver_window_button = QPushButton("独立窗口")
-        for button in (self.build_button, self.roi_button, self.check_button,
+        for button in (self.roi_button, self.check_button,
                        self.solve_button, self.solver_window_button):
             button.setObjectName("fastCalibToolButton")
         self.solve_button.setObjectName("fastCalibPrimaryButton")
         self.stop_operation_button.setObjectName("fastCalibDangerButton")
-        for button in (self.build_button, self.roi_button, self.check_button,
+        for button in (self.roi_button, self.check_button,
                        self.solve_button, self.stop_operation_button,
                        self.solver_window_button):
             button.setMinimumHeight(34)
         for index, button in enumerate((
-                self.build_button, self.roi_button, self.check_button,
-                self.solve_button, self.stop_operation_button,
-                self.solver_window_button)):
+                self.roi_button, self.check_button, self.solve_button,
+                self.solver_window_button, self.open_result_button,
+                self.stop_operation_button)):
             operation_grid.addWidget(button, index // 3, index % 3)
         operation_grid.setColumnStretch(0, 1)
         operation_grid.setColumnStretch(1, 1)
@@ -598,28 +544,30 @@ class Cam1At128pCalibPage(QWidget):
 
         status_panel = QFrame(action_panel)
         status_panel.setObjectName("fastCalibStatusPanel")
-        status_panel.setMaximumHeight(88)
         status_layout = QGridLayout(status_panel)
         status_layout.setContentsMargins(8, 6, 8, 6)
         status_layout.setHorizontalSpacing(7)
         status_layout.setVerticalSpacing(6)
         self.metric_values = {}
         for index, (key, label, initial) in enumerate((
-                ("scenes", "SCENES", "0"),
-                ("result", "RESULT", "无"),
-                ("adapter", "ADAPTER", "待检查"),
-                ("topic", "TOPIC", "/at128p/lidar_points"))):
+                ("scenes", "采集组数", "0"),
+                ("result", "最近结果", "无"),
+                ("adapter", "适配器", "待检查"),
+                ("topic", "点云话题", "/at128p/lidar_points"))):
             cell, value = self._metric_cell(label, initial)
             self.metric_values[key] = value
             status_layout.addWidget(cell, index // 2, index % 2)
         status_layout.setColumnStretch(0, 1)
         status_layout.setColumnStretch(1, 1)
         action_layout.addWidget(status_panel)
-        action_layout.addStretch(1)
+        result_hint = QLabel("结果为相机与激光雷达之间的外参，不代表车辆坐标系标定已完成。变换方向与单位以结果文件为准。")
+        result_hint.setObjectName("mutedText")
+        result_hint.setWordWrap(True)
+        action_layout.addWidget(result_hint)
+        return action_panel
 
     def _build_log(self, parent_layout):
         panel = Panel(self, "fastCalibLogPanel")
-        panel.setMaximumHeight(92)
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(12, 7, 12, 8)
         layout.setSpacing(5)
@@ -635,14 +583,13 @@ class Cam1At128pCalibPage(QWidget):
         self.local_log.setObjectName("fastCalibLocalLog")
         self.local_log.setReadOnly(True)
         self.local_log.setMaximumBlockCount(500)
-        self.local_log.setMinimumHeight(44)
-        self.local_log.setMaximumHeight(46)
-        self.local_log.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.local_log.setMinimumHeight(100)
+        self.local_log.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         layout.addWidget(self.local_log)
-        parent_layout.addWidget(panel, 0)
-        parent_layout.addSpacing(28)
+        parent_layout.addWidget(panel, 1)
 
     def _connect_signals(self):
+        self.camera_combo.currentIndexChanged.connect(self._camera_selection_changed)
         self.camera_refresh_button.clicked.connect(self.refresh_camera_devices)
         self.camera_connect_button.clicked.connect(self.toggle_camera)
         self.camera_gain_slider.valueChanged.connect(self.set_camera_gain_from_slider)
@@ -669,6 +616,8 @@ class Cam1At128pCalibPage(QWidget):
         for edit in (self.session, self.intrinsics, self.roi_source,
                      self.adapter, self.driver_script):
             edit.textChanged.connect(self.refresh_summary)
+            edit.setToolTip(edit.text())
+            edit.textChanged.connect(edit.setToolTip)
 
     def _add_path_row(self, row, label_text, edit, kind, create=False):
         label = QLabel(label_text)
@@ -731,6 +680,49 @@ class Cam1At128pCalibPage(QWidget):
         session = Path(text).expanduser() if text.strip() else Path()
         self.roi_source.setText(str(session / "calibration_results"))
         self.roi_source.setCursorPosition(0)
+        self.result_path = None
+        self._result_from_output = None
+
+    def selected_camera_serial(self):
+        if self.camera is not None and self.camera_selected:
+            return str(self.camera_selected["serial"])
+        return str(self.camera_combo.currentData() or "")
+
+    @staticmethod
+    def _intrinsics_serial(path):
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+            return str(data.get("camera_serial") or "")
+        except (OSError, ValueError, TypeError, AttributeError):
+            return ""
+
+    def _recommended_intrinsics(self, serial):
+        if not serial:
+            return None
+        # Read only the existing camera archive. Match JSON identity, never a
+        # guessed filename, and leave paths empty when this camera has no K/D.
+        root = PROJECT_ROOT / "data" / "camera"
+        candidates = [p for p in root.glob("**/intrinsics.json")
+                      if self._intrinsics_serial(p) == serial]
+        candidates.sort(key=lambda p: (
+            "calibration_recommended" not in str(p), -p.stat().st_mtime, str(p)))
+        return candidates[0] if candidates else None
+
+    def _camera_selection_changed(self):
+        serial = self.selected_camera_serial()
+        if serial != self._selection_serial:
+            self._selection_serial = serial
+            current = self.intrinsics.text().strip()
+            if serial and self._intrinsics_serial(current) != serial:
+                recommended = self._recommended_intrinsics(serial)
+                self.intrinsics.setText(str(recommended) if recommended else "")
+            self.camera_header.detail.setText(
+                f"当前设备：{serial}" if serial else "请选择设备进行预览与配对采集")
+            self.camera_header.detail.setToolTip(
+                f"所选相机 {serial}；实时预览和配对采集使用同一序列号" if serial else "尚未选择相机")
+            if self.camera is None:
+                self.camera_preview.setText("等待相机画面" if serial else "选择设备后连接相机")
+        self._update_buttons()
 
     def _browse_path(self, edit, kind):
         current = edit.text().strip() or str(Path.home())
@@ -776,7 +768,8 @@ class Cam1At128pCalibPage(QWidget):
                               "warning", LogLevel.WARNING)
             self.update_camera_controls()
             return
-        current = self.camera_combo.currentData() or "DB2189859"
+        current = self.camera_combo.currentData()
+        self.camera_combo.blockSignals(True)
         self.camera_combo.clear()
         seen = set()
         for entry in self.camera_devices:
@@ -787,12 +780,13 @@ class Cam1At128pCalibPage(QWidget):
             label = f"{entry['model']}  {serial}  {entry['ip']}"
             self.camera_combo.addItem(label, serial)
         index = self.camera_combo.findData(current)
-        if index < 0:
-            index = self.camera_combo.findData("DB2189859")
         if index >= 0:
             self.camera_combo.setCurrentIndex(index)
+        self.camera_combo.blockSignals(False)
+        self._camera_selection_changed()
         self._set_camera_status(f"发现 {len(seen)} 台相机")
         self.update_camera_controls()
+        self.devices_enumerated.emit(list(self.camera_devices))
 
     def toggle_camera(self):
         if self.camera is None:
@@ -807,19 +801,22 @@ class Cam1At128pCalibPage(QWidget):
             return
         owner = self.window()
         if getattr(owner, "camera", None) is not None or getattr(owner, "secondary_camera", None) is not None:
-            self._emit_status("请先在相机调试页断开相机，本页需要独占 cam1",
+            self._emit_status("请先在相机调试页断开相机，本页需要独占所选设备",
                               "warning", LogLevel.WARNING)
+            return
+        serial = self.selected_camera_serial()
+        if not serial:
+            self._emit_status("请先刷新设备列表并选择相机", "warning", LogLevel.WARNING)
+            return
+        busy = self._owner_camera_conflict(serial)
+        if busy:
+            self._emit_status(busy, "warning", LogLevel.WARNING)
             return
         try:
             sdk = self._ensure_camera_sdk()
             if not self.camera_devices:
                 self.camera_devices = enumerate_cameras(sdk)
-            serial = self.camera_combo.currentData() or "DB2189859"
             selected = select_camera(self.camera_devices, serial)
-            if selected["serial"] != "DB2189859":
-                self._emit_status(
-                    f"当前选择 {selected['serial']}；FAST-Calib 默认使用 cam1 DB2189859",
-                    "warning", LogLevel.WARNING)
             camera = sdk.MvCamera()
             check(camera.MV_CC_CreateHandle(selected["device_info"]),
                   "create camera handle")
@@ -850,9 +847,9 @@ class Cam1At128pCalibPage(QWidget):
             settings = camera_metadata(camera, sdk)
             size = f"{settings.get('Width', '?')}x{settings.get('Height', '?')}"
             self._set_camera_status(
-                "cam1 在线", f"cam1 在线 · {selected['serial']} · {size}")
+                "相机已连接", f"相机已连接 · {selected['serial']} · {size}")
             self.camera_timer.start()
-            self._emit_status(f"FAST-Calib 页面已连接 cam1：{selected['serial']}",
+            self._emit_status(f"FAST-Calib 页面已连接相机：{selected['serial']}",
                               "online")
         except (RuntimeError, OSError, cv2.error, ValueError) as exc:
             self.disconnect_camera()
@@ -886,7 +883,7 @@ class Cam1At128pCalibPage(QWidget):
                     self._append_log(f"关闭 FAST-Calib 相机预览时出错：{exc}",
                                      LogLevel.WARNING)
         self.camera_original_trigger_mode = None
-        self.camera_preview.setText("等待 cam1 画面")
+        self.camera_preview.setText("等待相机画面")
         self.camera_preview.setPixmap(QPixmap())
         self._set_camera_status("相机未连接")
         self.last_camera_gain_requested = None
@@ -900,10 +897,12 @@ class Cam1At128pCalibPage(QWidget):
             self.preview_process is not None and
             self.preview_process.state() != QProcess.NotRunning
         )
-        self.camera_connect_button.setText("断开cam1" if connected else "连接cam1")
-        self.camera_connect_button.setEnabled(connected or not preview_running)
-        self.camera_combo.setEnabled(not connected and not preview_running)
-        self.camera_refresh_button.setEnabled(not connected and not preview_running)
+        selection_locked = connected or preview_running or self.operation_process is not None
+        self.camera_connect_button.setText("断开相机" if connected else "连接相机")
+        self.camera_connect_button.setEnabled(
+            connected or (bool(self.selected_camera_serial()) and not selection_locked))
+        self.camera_combo.setEnabled(not selection_locked)
+        self.camera_refresh_button.setEnabled(not selection_locked)
         self.camera_gain_slider.setEnabled(connected)
         self.camera_gain_spin.setEnabled(connected)
         self.camera_apply_gain_button.setEnabled(connected)
@@ -917,12 +916,12 @@ class Cam1At128pCalibPage(QWidget):
             return
         if info.get("lost_packets"):
             self._set_camera_status(
-                "cam1 丢包", f"cam1 在线 · 丢包 {info.get('lost_packets')}")
+                "相机丢包", f"{self.selected_camera_serial()} · 丢包 {info.get('lost_packets')}")
             return
         self.display_frame(self.camera_preview, frame)
         self.camera_frame.emit(self.camera_selected["serial"], frame)
         self._set_camera_status(
-            "cam1 在线", f"cam1 在线 · frame {info.get('frame_number', '-')}")
+            "相机采集中", f"{self.selected_camera_serial()} · frame {info.get('frame_number', '-')}")
 
     @staticmethod
     def display_frame(label, frame):
@@ -1026,24 +1025,37 @@ class Cam1At128pCalibPage(QWidget):
                 self.lidar_choose_correction):
             widget.setEnabled(not active)
         self._update_buttons()
+        if active:
+            self.lidar_view.set_stream_state("waiting")
+        self.presentation_changed.emit()
         self.active_changed.emit(self.has_running_processes())
 
     def on_lidar_status(self, text):
         text = str(text)
-        self.lidar_status.setText(text)
+        state, summary = lidar_status_presentation(text)
+        self.lidar_status.setText(summary)
+        self.lidar_status.setToolTip(text)
+        self._set_label_state(self.lidar_status, "warning" if state in ("stale", "waiting") else state)
+        self.lidar_status.setVisible(state != "offline")
+        self.lidar_view.set_stream_state(state)
+        if state != "online":
+            self.lidar_stats.hide()
+        self.presentation_changed.emit()
         if text != self._last_lidar_status:
             self._last_lidar_status = text
-            state = "online" if "采集中" in text else "warning"
-            self._emit_status(f"FAST-Calib 点云：{text}", state)
+            tone = {"offline": "neutral", "waiting": "neutral", "stale": "warning"}.get(state, state)
+            self._emit_status(f"FAST-Calib 点云：{text}", tone)
 
     def show_lidar_frame(self, frame):
         points = frame.get("points", []) if isinstance(frame, dict) else []
         stale = bool(frame.get("stale")) if isinstance(frame, dict) else True
         self.lidar_view.set_points(points)
         self.lidar_view.set_stream_state("stale" if stale else "online")
+        self.presentation_changed.emit()
         if stale:
-            self.lidar_stats.setText("点云中断或等待数据")
+            self.lidar_stats.hide()
             return
+        self.lidar_stats.show()
         rate = frame.get("rate") if isinstance(frame, dict) else None
         try:
             rate_text = f"{float(rate):.1f} Hz"
@@ -1072,11 +1084,19 @@ class Cam1At128pCalibPage(QWidget):
         label.update()
 
     def _set_state(self, state, text):
-        self.state_label.setText(text)
+        self._state_text = str(text)
+        self.state_label.setToolTip(self._state_text)
+        self._refresh_state_text()
         self.state_label.setProperty("state", state)
         self.state_label.style().unpolish(self.state_label)
         self.state_label.style().polish(self.state_label)
         self.state_label.update()
+
+    def _refresh_state_text(self):
+        if not hasattr(self, "state_label"):
+            return
+        self.state_label.setText(self.state_label.fontMetrics().elidedText(
+            self._state_text, Qt.ElideRight, max(0, self.state_label.width() - 20)))
 
     def _path_from_edit(self, edit):
         return Path(edit.text().strip()).expanduser()
@@ -1128,11 +1148,10 @@ class Cam1At128pCalibPage(QWidget):
         self._set_metric_value(
             "adapter", "已编译" if self._adapter_binaries_exist() else "未编译")
         latest = self._latest_result()
-        self.result_path = latest or self.result_path
+        self.result_path = latest
         self._set_metric_value(
             "result", latest.parent.parent.name if latest else "无")
-        self.open_result_button.setEnabled(
-            latest is not None or BASELINE_RESULT_DIR.is_dir())
+        self.open_result_button.setEnabled(latest is not None)
 
     def _set_metric_value(self, key, text):
         label = self.metric_values[key]
@@ -1189,21 +1208,36 @@ class Cam1At128pCalibPage(QWidget):
 
     def _preflight_tool(self):
         if not TOOL_DIR.is_dir():
-            self._emit_status(f"cam1-AT128P 工具目录不存在：{TOOL_DIR}", "error",
+            self._emit_status(f"相机—AT128P 工具目录不存在：{TOOL_DIR}", "error",
                               LogLevel.ERROR)
             return False
         return True
 
+    def _owner_camera_conflict(self, serial):
+        """Honor six-view workers, including handles still opening or closing."""
+        owner = self.window()
+        connected = getattr(owner, "connected_camera_serials", None)
+        occupied = set(connected()) if callable(connected) else set()
+        occupied.update(getattr(owner, "preview_workers", {}))
+        occupied.update(getattr(owner, "_stopping_preview_workers", {}))
+        if serial in occupied:
+            return (f"相机 {serial} 正由总览预览占用或正在连接/关闭；"
+                    "请先在总览或相机调试页断开并等待释放")
+        return ""
+
     def _owner_busy(self):
         owner = self.window()
         if self.camera is not None:
-            return "请先断开本页 cam1 实时预览，再打开一键采集窗口"
+            return "请先断开本页相机实时预览，再打开配对采集窗口"
         if self.lidar_controller.active:
             return "请先停止本页 AT128P 点云预览，再打开一键采集窗口"
         if getattr(owner, "camera", None) is not None:
-            return "请先在相机调试页断开海康相机，配对采集需要独占 cam1"
+            return "请先在相机调试页断开相机，配对采集需要独占所选设备"
         if getattr(owner, "secondary_camera", None) is not None:
             return "请先停止双相机预览，配对采集需要独占相机 SDK"
+        busy = self._owner_camera_conflict(self.selected_camera_serial())
+        if busy:
+            return busy
         lidar_page = getattr(owner, "lidar_page", None)
         controller = getattr(lidar_page, "controller", None)
         if getattr(controller, "active", False):
@@ -1216,6 +1250,10 @@ class Cam1At128pCalibPage(QWidget):
             return
         if not self._preflight_tool():
             return
+        serial = self.selected_camera_serial()
+        if not serial:
+            self._emit_status("请在“观测与采集”中刷新设备列表并选择相机", "warning", LogLevel.WARNING)
+            return
         busy = self._owner_busy()
         if busy:
             self._emit_status(busy, "warning", LogLevel.WARNING)
@@ -1226,6 +1264,13 @@ class Cam1At128pCalibPage(QWidget):
                               LogLevel.ERROR)
             return
         session = self.session_path()
+        try:
+            validate_capture_session(session, serial)
+            if self.intrinsics.text().strip() and self._intrinsics_serial(self.intrinsics_path()) != serial:
+                raise RuntimeError("当前内参不属于所选相机，请重新选择匹配的内参 JSON")
+        except (RuntimeError, OSError, ValueError) as exc:
+            self._emit_status(str(exc), "error", LogLevel.ERROR)
+            return
         session.mkdir(parents=True, exist_ok=True)
         live_preview = TOOL_DIR / "live_preview.py"
         driver_option = ""
@@ -1234,10 +1279,13 @@ class Cam1At128pCalibPage(QWidget):
                 "--lidar-start-script "
                 f"{shlex.quote(str(self.driver_script_path()))} "
             )
+        intrinsic_option = (f"--intrinsics {shlex.quote(str(self.intrinsics_path()))} "
+                            if self.intrinsics.text().strip() else "")
         command = (
             f"source {shlex.quote(str(ros_setup))} && "
             f"exec /usr/bin/python3 {shlex.quote(str(live_preview))} "
-            "--serial DB2189859 --paired-record --auto-start-lidar "
+            f"--serial {shlex.quote(serial)} --paired-record --auto-start-lidar "
+            f"{intrinsic_option}"
             f"{driver_option}"
             f"--output-dir {shlex.quote(str(session))} "
             "--window-width 1180 --preview-height 760"
@@ -1252,7 +1300,7 @@ class Cam1At128pCalibPage(QWidget):
         self.preview_process = process
         self.preview_stopping = False
         self.local_log.appendPlainText("")
-        self._emit_status(f"正在启动 cam1-AT128P 配对采集：{session}", "online")
+        self._emit_status(f"正在启动相机 {serial}—AT128P 配对采集：{session}", "online")
         process.start("setsid", ["/bin/bash", "-lc", command])
         self._update_buttons()
         self.active_changed.emit(True)
@@ -1333,6 +1381,8 @@ class Cam1At128pCalibPage(QWidget):
         adapter = self.adapter_path()
         if operation == "build":
             return "/bin/bash", [str(adapter / "build.sh")]
+        serial = self.selected_camera_serial()
+        identity_args = ["--serial", serial] if serial else []
         if operation == "roi":
             return "/usr/bin/python3", [
                 str(TOOL_DIR / "board_roi_extractor.py"),
@@ -1340,7 +1390,7 @@ class Cam1At128pCalibPage(QWidget):
                 "--session", str(session),
                 "--intrinsics", str(intrinsics),
                 "--output", str(roi_source),
-            ]
+            ] + identity_args
         command = [
             str(TOOL_DIR / "fast_calib_runner.py"),
             "--session", str(session),
@@ -1348,7 +1398,7 @@ class Cam1At128pCalibPage(QWidget):
             "--roi-source", str(roi_source),
             "--adapter", str(adapter),
             "--holdout", str(self.holdout.value()),
-        ]
+        ] + identity_args
         if operation == "check":
             command.append("--dry-run")
         return "/usr/bin/python3", command
@@ -1365,9 +1415,16 @@ class Cam1At128pCalibPage(QWidget):
                               LogLevel.WARNING)
             return
         if operation in ("roi", "check", "solve") and not self.intrinsics_path().is_file():
-            self._emit_status(f"cam1 内参不存在：{self.intrinsics_path()}",
+            self._emit_status("请先选择有效的相机内参 JSON",
                               "warning", LogLevel.WARNING)
             return
+        if operation in ("roi", "check", "solve"):
+            try:
+                validate_session_identity(
+                    session, self.intrinsics_path(), self.selected_camera_serial() or None)
+            except (RuntimeError, OSError, ValueError) as exc:
+                self._emit_status(str(exc), "error", LogLevel.ERROR)
+                return
         program, arguments = self.operation_command(operation)
         process = QProcess(self)
         process.setWorkingDirectory(str(TOOL_DIR))
@@ -1460,10 +1517,12 @@ class Cam1At128pCalibPage(QWidget):
         process.finished.connect(self._solver_window_finished)
         process.errorOccurred.connect(self._solver_window_error)
         self.solver_window_process = process
-        process.start(
-            "/usr/bin/python3",
-            [str(TOOL_DIR / "fast_calib_gui.py"), "--session", str(session)],
-        )
+        arguments = [str(TOOL_DIR / "fast_calib_gui.py"), "--session", str(session)]
+        if self.intrinsics.text().strip():
+            arguments += ["--intrinsics", str(self.intrinsics_path())]
+        if self.selected_camera_serial():
+            arguments += ["--serial", self.selected_camera_serial()]
+        process.start("/usr/bin/python3", arguments)
         self._emit_status(f"已打开独立 FAST-Calib 求解窗口：{session}", "online")
         self._update_buttons()
         self.active_changed.emit(True)
@@ -1512,7 +1571,7 @@ class Cam1At128pCalibPage(QWidget):
             path = latest.parent if latest.is_file() else latest
             self._open_path(path)
             return
-        self._open_path(BASELINE_RESULT_DIR)
+        self._emit_status("当前会话尚无标定结果；历史基线请从输入准备页单独打开", "neutral")
 
     def local_log_clear(self):
         self.local_log.clear()
@@ -1531,7 +1590,11 @@ class Cam1At128pCalibPage(QWidget):
             self.solver_window_process.state() != QProcess.NotRunning
         )
         live_active = self.camera is not None or self.lidar_controller.active
-        self.preview_button.setEnabled(not preview_running and not live_active)
+        self.preview_button.setEnabled(
+            bool(self.selected_camera_serial()) and not preview_running and not live_active and not operation_running)
+        self.preview_button.setToolTip(
+            f"使用所选相机 {self.selected_camera_serial()} 与 AT128P 采集配对数据"
+            if self.selected_camera_serial() else "请先在上方设备列表中选择相机")
         self.preview_stop_button.setEnabled(preview_running)
         for button in (self.build_button, self.roi_button, self.check_button,
                        self.solve_button):
@@ -1556,13 +1619,13 @@ class Cam1At128pCalibPage(QWidget):
 
     def status_summary(self):
         if self.camera is not None and self.lidar_controller.active:
-            return "观测中", "cam1 画面与 AT128P 点云正在实时显示", "online"
+            return "观测中", "所选相机与 AT128P 实时预览已启动", "online"
         if self.camera is not None:
-            return "相机在线", "cam1 实时画面正在显示", "online"
+            return "相机已连接", f"当前相机：{self.selected_camera_serial()}", "online"
         if self.lidar_controller.active:
             return "点云在线", "AT128P 点云正在实时显示", "online"
         if self.preview_process is not None and self.preview_process.state() != QProcess.NotRunning:
-            return "采集中", "cam1-AT128P 配对预览运行中", "online"
+            return "采集中", "相机—AT128P 配对预览运行中", "online"
         if self.operation_process is not None and self.operation_process.state() != QProcess.NotRunning:
             name = self.operation_name or "FAST-Calib"
             return "求解中", f"{name} 任务运行中", "online"

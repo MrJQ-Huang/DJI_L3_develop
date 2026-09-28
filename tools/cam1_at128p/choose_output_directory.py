@@ -6,11 +6,12 @@ import os
 import sys
 from pathlib import Path
 
-from PyQt5.QtCore import QUrl
+from PyQt5.QtCore import QUrl, Qt
 from PyQt5.QtWidgets import (
     QApplication,
     QDialog,
     QDialogButtonBox,
+    QComboBox,
     QFileDialog,
     QHBoxLayout,
     QLabel,
@@ -18,6 +19,12 @@ from PyQt5.QtWidgets import (
     QPushButton,
     QVBoxLayout,
 )
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from calibration_system.core.theme import apply_theme
 
 
 def mounted_volumes():
@@ -45,16 +52,29 @@ class DirectoryDialog(QDialog):
         self.selected = None
         self.volumes = mounted_volumes()
         self.setWindowTitle(title)
-        self.resize(820, 190)
+        available = QApplication.primaryScreen().availableGeometry()
+        self.resize(min(820, available.width()), min(300, available.height()))
+        self.setMinimumSize(420, 240)
 
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel(
+        layout.setContentsMargins(20, 18, 20, 18)
+        layout.setSpacing(12)
+        heading = QLabel("采集数据保存位置")
+        heading.setObjectName("panelTitle")
+        layout.addWidget(heading)
+        description = QLabel(
             "输入或浏览本轮采集根目录；可以填写尚未创建的新目录。"
-            "每次保存会在其中自动建立 scene_时间戳。"))
+            "每次保存会在其中自动建立 scene_时间戳。")
+        description.setWordWrap(True)
+        description.setObjectName("mutedText")
+        layout.addWidget(description)
 
         path_row = QHBoxLayout()
         self.path_edit = QLineEdit(str(Path(initial).expanduser()))
-        self.path_edit.setMinimumWidth(620)
+        self.path_edit.setMinimumWidth(0)
+        self.path_edit.setCursorPosition(0)
+        self.path_edit.setToolTip(self.path_edit.text())
+        self.path_edit.textChanged.connect(self.path_edit.setToolTip)
         browse = QPushButton("浏览…")
         browse.clicked.connect(self.browse)
         path_row.addWidget(self.path_edit, 1)
@@ -64,18 +84,28 @@ class DirectoryDialog(QDialog):
         if self.volumes:
             volume_row = QHBoxLayout()
             volume_row.addWidget(QLabel("移动硬盘快捷入口："))
+            volume_combo = QComboBox()
+            volume_combo.setMinimumWidth(0)
+            volume_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            volume_combo.setMinimumContentsLength(16)
+            volume_combo.addItem("选择已挂载的移动磁盘…", None)
             for volume in self.volumes:
-                button = QPushButton(f"{volume.name}  ({volume})")
-                button.clicked.connect(
-                    lambda _checked=False, value=volume: self.path_edit.setText(str(value)))
-                volume_row.addWidget(button)
-            volume_row.addStretch(1)
+                volume_combo.addItem(f"{volume.name}  ({volume})", str(volume))
+            volume_combo.activated.connect(
+                lambda index: self.path_edit.setText(volume_combo.itemData(index))
+                if volume_combo.itemData(index) else None)
+            volume_row.addWidget(volume_combo, 1)
             layout.addLayout(volume_row)
 
         self.error = QLabel("")
-        self.error.setStyleSheet("color: #c62828;")
+        self.error.setObjectName("fastCalibPathState")
+        self.error.setProperty("state", "bad")
+        self.error.setWordWrap(True)
         layout.addWidget(self.error)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Ok).setText("使用此目录")
+        buttons.button(QDialogButtonBox.Ok).setObjectName("primaryButton")
+        buttons.button(QDialogButtonBox.Cancel).setText("取消")
         buttons.accepted.connect(self.validate_and_accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
@@ -118,7 +148,10 @@ def main():
     )
     args = parser.parse_args()
 
+    QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
+    QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
     app = QApplication(sys.argv[:1])
+    apply_theme(app)
     dialog = DirectoryDialog(args.initial, args.title)
     if dialog.exec_() != QDialog.Accepted or dialog.selected is None:
         return 1

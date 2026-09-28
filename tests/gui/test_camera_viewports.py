@@ -47,7 +47,7 @@ class CameraViewportTest(unittest.TestCase):
                         self.app.processEvents()
                     self.assertEqual([label.size() for label in labels], initial)
                     for label in labels:
-                        self.assertEqual(label.height(), 360)
+                        self.assertGreaterEqual(label.height(), 120)
                         self.assertLessEqual(label.pixmap().width(), label.contentsRect().width())
                         self.assertLessEqual(label.pixmap().height(), label.contentsRect().height())
             finally:

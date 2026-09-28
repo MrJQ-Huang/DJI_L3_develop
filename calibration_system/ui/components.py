@@ -1,6 +1,6 @@
 """Small, reusable Qt widgets for the perception workstation UI."""
 
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, pyqtSlot
 from PyQt5.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -8,6 +8,7 @@ from PyQt5.QtWidgets import (
     QFrame,
     QFileDialog,
     QHBoxLayout,
+    QLayout,
     QLabel,
     QPlainTextEdit,
     QPushButton,
@@ -17,6 +18,17 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 from calibration_system.ui.shared_logging import LogLevel, LogSource, SharedLogBus
+
+
+class ViewportLayout(QVBoxLayout):
+    """Let task panes scroll internally, not grow the outer workspace.
+
+    Use only for roots whose form/table children already manage overflow.
+    Ordinary form layouts must retain height-for-width for wrapped labels.
+    """
+
+    def hasHeightForWidth(self):
+        return False
 
 
 class Panel(QFrame):
@@ -54,10 +66,10 @@ class StatusChip(QFrame):
         self.setObjectName("statusChip")
         self.setProperty("sensor", sensor)
         self.setProperty("state", "neutral")
-        self.setMinimumWidth(156)
-        self.setMinimumHeight(54)
+        self.setMinimumWidth(104)
+        self.setMinimumHeight(38)
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(10, 6, 10, 6)
+        layout.setContentsMargins(9, 4, 9, 4)
         layout.setSpacing(8)
         self.dot = QLabel()
         self.dot.setObjectName("statusDot")
@@ -81,10 +93,17 @@ class StatusChip(QFrame):
         self.update()
 
     def set_state(self, value, state="neutral"):
+        if self.value.text() == value and self.property("state") == state:
+            return
         self.value.setText(value)
         self.setProperty("state", state)
         self.style().unpolish(self)
         self.style().polish(self)
+        # The dot's QSS selector depends on its parent's dynamic state. Qt
+        # does not invalidate that child's style when only the parent changes.
+        self.dot.style().unpolish(self.dot)
+        self.dot.style().polish(self.dot)
+        self.dot.update()
         self.update()
 
 
@@ -125,10 +144,12 @@ class SharedLogPanel(QFrame):
         self._collapsed = True
 
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 9, 12, 10)
+        self._body_layout = layout
+        layout.setContentsMargins(10, 5, 10, 5)
         layout.setSpacing(7)
 
         header = QHBoxLayout()
+        self._header_layout = header
         header.setContentsMargins(0, 0, 0, 0)
         header.setSpacing(7)
         title = QLabel("运行日志")
@@ -139,6 +160,17 @@ class SharedLogPanel(QFrame):
         header.addWidget(self.count_label)
         header.addStretch(1)
 
+        self.filter_controls = QWidget(self)
+        # This group may wrap below the actions. Its wide-screen size hint
+        # must not force the main window wider before resizeEvent can reflow it.
+        self.filter_controls.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        filters = QHBoxLayout(self.filter_controls)
+        filters.setSizeConstraint(QLayout.SetNoConstraint)
+        filters.setContentsMargins(0, 0, 0, 0)
+        filters.setSpacing(7)
+        header.addWidget(self.filter_controls)
+        self._filters_wrapped = None
+
         self.source_filter = QComboBox()
         self.source_filter.setObjectName("logFilter")
         self.source_filter.addItem("全部来源", "")
@@ -146,7 +178,7 @@ class SharedLogPanel(QFrame):
                        LogSource.LIDAR, LogSource.ROS, LogSource.SDK):
             self.source_filter.addItem(source.value, source.value)
         self.source_filter.setToolTip("按日志来源筛选")
-        header.addWidget(self.source_filter)
+        filters.addWidget(self.source_filter)
 
         self.level_filter = QComboBox()
         self.level_filter.setObjectName("logFilter")
@@ -155,12 +187,12 @@ class SharedLogPanel(QFrame):
                       LogLevel.ERROR, LogLevel.CRITICAL):
             self.level_filter.addItem(level.name, level.name)
         self.level_filter.setToolTip("按日志级别筛选")
-        header.addWidget(self.level_filter)
+        filters.addWidget(self.level_filter)
 
         self.follow_check = QCheckBox("自动滚动")
         self.follow_check.setObjectName("logFollow")
         self.follow_check.setChecked(True)
-        header.addWidget(self.follow_check)
+        filters.addWidget(self.follow_check)
 
         self.copy_button = QPushButton("复制")
         self.copy_button.setObjectName("logToolButton")
@@ -176,7 +208,10 @@ class SharedLogPanel(QFrame):
 
         self.clear_button = QPushButton("清空")
         self.clear_button.setObjectName("logToolButton")
-        self.clear_button.clicked.connect(self.bus.clear)
+        self.clear_button.setToolTip(
+            "清空全部来源的当前运行日志，不删除磁盘日志或采集数据；后续日志仍会显示")
+        # clicked(bool) must not become SharedLogBus.clear(source=False).
+        self.clear_button.clicked.connect(self.clear)
         header.addWidget(self.clear_button)
 
         self.toggle_button = QToolButton()
@@ -210,7 +245,6 @@ class SharedLogPanel(QFrame):
             self.follow_check,
             self.copy_button,
             self.export_button,
-            self.clear_button,
             self.view,
         ):
             widget.setVisible(not self._collapsed)
@@ -219,6 +253,28 @@ class SharedLogPanel(QFrame):
         self.toggle_button.setToolTip(
             "展开运行日志" if self._collapsed else "收起运行日志")
         self.setFixedHeight(46 if self._collapsed else 156)
+        self.filter_controls.setVisible(not self._collapsed)
+        self._adapt_filter_layout()
+
+    def _adapt_filter_layout(self):
+        wrapped = self.width() < 760
+        if wrapped == self._filters_wrapped:
+            return
+        self._filters_wrapped = wrapped
+        self._header_layout.removeWidget(self.filter_controls)
+        self._body_layout.removeWidget(self.filter_controls)
+        if wrapped:
+            self._body_layout.insertWidget(1, self.filter_controls)
+        else:
+            self._header_layout.insertWidget(3, self.filter_controls)
+        self.filter_controls.setSizePolicy(
+            QSizePolicy.Ignored if not wrapped else QSizePolicy.Preferred,
+            QSizePolicy.Preferred)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "filter_controls"):
+            self._adapt_filter_layout()
 
     def _filters(self):
         source = self.source_filter.currentData() or None
@@ -260,5 +316,7 @@ class SharedLogPanel(QFrame):
         if path:
             self.bus.export(path, records=self._filtered_records())
 
+    @pyqtSlot()
     def clear(self):
+        """Clear all in-memory history, independently of the view filters."""
         self.bus.clear()

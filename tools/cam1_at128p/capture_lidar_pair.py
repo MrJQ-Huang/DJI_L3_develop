@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""One action: one cam1 PNG and ten seconds of ROS2 point clouds.
+"""One action: one selected-camera PNG and ten seconds of ROS2 point clouds.
 Static calibration only; this is not hardware exposure synchronization.
 """
 import argparse
@@ -14,6 +14,10 @@ from pathlib import Path
 import yaml
 
 HERE = Path(__file__).resolve().parent
+try:
+    from .camera_identity import LEGACY_CAM1_SERIAL, validate_capture_session
+except ImportError:
+    from camera_identity import LEGACY_CAM1_SERIAL, validate_capture_session
 
 def bag_state(bag):
     databases = list(bag.glob('*.db3'))
@@ -25,13 +29,14 @@ def bag_state(bag):
     except sqlite3.Error:
         return 0, None, None
 
-def capture(root, snapshot=None):
+def capture(root, snapshot=None, serial=LEGACY_CAM1_SERIAL):
     root = Path(root).expanduser().resolve()
+    serial = validate_capture_session(root, serial)
     root.mkdir(parents=True, exist_ok=True)
     scene = root / ('scene_' + datetime.now().strftime('%Y%m%d_%H%M%S_%f'))
     scene.mkdir(parents=True, exist_ok=False)
     bag = scene/'at128p'
-    report = {'status':'INCOMPLETE','camera_serial':'DB2189859',
+    report = {'status':'INCOMPLETE','camera_serial':serial,
               'topic':'/at128p/lidar_points','static_scene_required':True,
               'hardware_synchronized':False}
     recorder = None
@@ -57,7 +62,7 @@ def capture(root, snapshot=None):
             else:
                 with (scene/'camera.log').open('w') as camlog:
                     subprocess.run([sys.executable,str(HERE/'mvs_capture.py'),'snapshot',
-                        '--serial','DB2189859','--output',str(scene/'image.png')],
+                        '--serial',serial,'--output',str(scene/'image.png')],
                         stdout=camlog,stderr=subprocess.STDOUT,check=True,timeout=6)
             while time.monotonic()-start<10:
                 if recorder.poll() is not None:
@@ -74,10 +79,10 @@ def capture(root, snapshot=None):
             image_capture_unix_ns=stamp,image_within_bag_time=bool(count and first<=stamp<=last))
         if count<2 or report['duration_s']<9 or not report['image_within_bag_time']:
             raise RuntimeError('点云不足 9 秒或相机保存不在录包时段内；该组不合格')
-        if image['camera_serial']!='DB2189859' or image['frame']['lost_packets']:
+        if image['camera_serial']!=serial or image['frame']['lost_packets']:
             raise RuntimeError('相机序列号或丢包检查失败')
-        if (image['frame']['width'],image['frame']['height'])!=(1920,1200):
-            raise RuntimeError('分辨率不是当前内参对应的 1920x1200')
+        if min(image['frame']['width'],image['frame']['height'])<=0:
+            raise RuntimeError('相机图像分辨率无效；求解时仍须匹配所选设备内参分辨率')
         if image['image_stats']['p99']<5:
             raise RuntimeError('照片接近全黑，请检查曝光和镜头')
         report['status']='CAPTURE_OK_NOT_CALIBRATED'
@@ -103,14 +108,16 @@ def main():
     p.add_argument('--root',type=Path,required=True,
                    help='本轮采集根目录；每组会在其中新建 scene_时间戳')
     p.add_argument('--once',action='store_true')
+    p.add_argument('--serial',default=LEGACY_CAM1_SERIAL,
+                   help='相机序列号；仅为兼容历史脚本默认 DB2189859，其他相机必须显式指定')
     args=p.parse_args()
     print('请先退出相机 preview / GUI / MVS，保留 AT128P 驱动运行。\n不会移动设备或改变 IP；每组自动新建目录。',flush=True)
     if args.once:
-        return 0 if capture(args.root.resolve()) else 1
+        return 0 if capture(args.root.resolve(),serial=args.serial) else 1
     while True:
         if input('\n板停稳后按 Enter 采一组；输入 q 后 Enter 退出：').strip().lower()=='q':
             return 0
-        capture(args.root.resolve())
+        capture(args.root.resolve(),serial=args.serial)
 
 if __name__=='__main__':
     try: sys.exit(main())
