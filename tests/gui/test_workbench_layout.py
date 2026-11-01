@@ -12,6 +12,7 @@ from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication, QMessageBox
 from calibration_system.core.theme import apply_theme
 from calibration_system.ui.main_window import JointCalibrationWindow
+from calibration_system.ui.shared_logging import LogSource
 
 
 class WorkbenchLayoutTest(unittest.TestCase):
@@ -128,12 +129,15 @@ class WorkbenchLayoutTest(unittest.TestCase):
 
     def test_sidebar_manual_choice_overrides_automatic_compact_breakpoint(self):
         window = self.window
-        for width, expected_sidebar in ((1366, 188), (1000, 64), (1366, 188), (1000, 64)):
+        for width, expected_sidebar in ((1366, 188), (1000, 188), (1366, 188), (1000, 188)):
             window.resize(width, 700)
             self.flush()
             self.assertEqual(window.sidebar.width(), expected_sidebar)
 
         # A narrow screen starts compact, but the operator can still expand it.
+        window.resize(800, 700)
+        self.flush()
+        self.assertEqual(window.sidebar.width(), 64)
         QTest.mouseClick(window.sidebar_toggle_button, Qt.LeftButton)
         self.flush()
         self.assertEqual(window.sidebar.width(), 188)
@@ -249,6 +253,50 @@ class WorkbenchLayoutTest(unittest.TestCase):
             lidar._on_controller_status("激光雷达采集已停止")
         self.assertEqual(window.lidar_chip.value.text(), "未启动")
         self.assertEqual(window.lidar_chip.property("state"), "neutral")
+
+    def test_lidar_status_signal_updates_global_and_lidar_log_sources(self):
+        message = "点云已中断：请检查激光雷达供电、网线和 UDP 端口"
+        self.window.lidar_page.controller.status.emit(message)
+        self.flush()
+        records = self.window.log_bus.snapshot()
+        self.assertTrue(any(record.source == LogSource.LIDAR and
+                            record.message == message for record in records))
+        self.assertFalse(any(record.source == LogSource.SYSTEM and
+                             record.message == message for record in records))
+
+    def test_camera_and_radar_health_states_are_not_only_system_logs(self):
+        self.window.log_bus.clear()
+        self.window._last_sensor_log_statuses.clear()
+        self.window.update_sensor_statuses()
+        self.flush()
+        records = self.window.log_bus.snapshot()
+        self.assertTrue(any(record.source == LogSource.CAMERA and
+                            "MVS SDK" in record.message for record in records))
+        self.assertTrue(any(record.source == LogSource.RADAR and
+                            "ARS548" in record.message for record in records))
+
+    def test_sensor_statuses_are_mirrored_to_device_sources_without_duplicates(self):
+        cases = (
+            ("相机连接失败：MVS SDK 不可用", LogSource.CAMERA),
+            ("毫米波驱动启动失败：Nebula 工作空间尚未构建", LogSource.RADAR),
+            ("雷达显示启动失败：进程不可用", LogSource.RADAR),
+            ("激光雷达采集中", LogSource.LIDAR),
+            ("激光雷达采集已停止", LogSource.LIDAR),
+            ("点云已中断：请检查激光雷达供电、网线和 UDP 端口", LogSource.LIDAR),
+            ("FAST-Calib 点云：正在启动 AT128 采集，等待点云…", LogSource.LIDAR),
+        )
+        for message, source in cases:
+            with self.subTest(source=source):
+                self.window.set_status(message)
+                self.window.set_status(message)
+                records = [record for record in self.window.log_bus.snapshot(source=source)
+                           if record.message == message]
+                self.assertEqual(len(records), 1)
+                self.assertEqual(sum(record.message == message
+                                     for record in self.window.log_bus.snapshot()), 1)
+                self.assertFalse(any(record.source == LogSource.SYSTEM and
+                                     record.message == message
+                                     for record in self.window.log_bus.snapshot()))
 
     def test_lidar_chip_distinguishes_calibration_preview_and_playback(self):
         window = self.window

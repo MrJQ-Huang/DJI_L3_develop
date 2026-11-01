@@ -46,7 +46,7 @@ from calibration_system.ui.components import (
     Panel, SectionHeader, SharedLogPanel, SharedLogProxy, StatusChip, ViewportLayout,
     configure_readout)
 from calibration_system.ui.overview_page import OverviewPage
-from calibration_system.ui.icons import navigation_icon, sidebar_toggle_icon
+from calibration_system.ui.icons import lab_brand_icon, navigation_icon, sidebar_toggle_icon
 from calibration_system.ui.shared_logging import LogLevel, LogSource, SharedLogBus
 
 
@@ -720,6 +720,9 @@ class JointCalibrationWindow(QMainWindow):
         self._sidebar_icons = {state: sidebar_toggle_icon(state) for state in (False, True)}
         self.log_bus = SharedLogBus(self)
         self.log = SharedLogProxy(self.log_bus, LogSource.SYSTEM)
+        # Device transitions use their own log sources; the footer presents
+        # the latest status independently of the log source.
+        self._last_sensor_log_statuses = {}
         self.sdk = None
         self.camera = None
         self.secondary_camera = None
@@ -779,6 +782,7 @@ class JointCalibrationWindow(QMainWindow):
         self.timer.timeout.connect(self.update_frame)
 
         self.setWindowTitle(WINDOW_TITLE)
+        self.setWindowIcon(lab_brand_icon())
         self.setWindowFlag(Qt.WindowMaximizeButtonHint, True)
         screen = QApplication.primaryScreen()
         available = screen.availableGeometry() if screen else None
@@ -1027,13 +1031,23 @@ class JointCalibrationWindow(QMainWindow):
 
         top_bar = QWidget(shell)
         top_bar.setObjectName("topBar")
+        self.top_bar = top_bar
         top_layout = QHBoxLayout(top_bar)
+        self.top_layout = top_layout
         top_layout.setContentsMargins(16, 7, 16, 7)
         top_layout.setSpacing(14)
+        self.top_brand_mark = QLabel(top_bar)
+        self.top_brand_mark.setObjectName("labBrandMark")
+        self.top_brand_mark.setPixmap(lab_brand_icon().pixmap(QSize(40, 40)))
+        self.top_brand_mark.setFixedSize(42, 42)
+        self.top_brand_mark.setAlignment(Qt.AlignCenter)
+        self.top_brand_mark.setToolTip("西电杭州研究院 · 汽车电子所 · 311 实验室")
+        self.top_brand_mark.setAccessibleName("311 实验室品牌标识")
+        top_layout.addWidget(self.top_brand_mark)
         top_title = QLabel("空地感知")
         top_title.setObjectName("topBarTitle")
         top_layout.addWidget(top_title)
-        top_subtitle = QLabel("MULTI-SENSOR CALIBRATION WORKBENCH")
+        top_subtitle = QLabel("311 LAB  /  MULTI-SENSOR CALIBRATION")
         top_subtitle.setObjectName("topBarSubtitle")
         self.top_subtitle = top_subtitle
         top_layout.addWidget(top_subtitle)
@@ -1099,6 +1113,7 @@ class JointCalibrationWindow(QMainWindow):
 
         content = QWidget(body)
         content_layout = QVBoxLayout(content)
+        self.content_layout = content_layout
         content_layout.setContentsMargins(16, 12, 16, 12)
         content_layout.setSpacing(10)
         header = QHBoxLayout()
@@ -1151,6 +1166,7 @@ class JointCalibrationWindow(QMainWindow):
         bottom_bar = QWidget(shell)
         bottom_bar.setObjectName("bottomBar")
         bottom_layout = QHBoxLayout(bottom_bar)
+        self.bottom_layout = bottom_layout
         bottom_layout.setContentsMargins(20, 6, 20, 6)
         bottom_layout.setSpacing(12)
         self.footer_status = QLabel("系统就绪")
@@ -1225,9 +1241,58 @@ class JointCalibrationWindow(QMainWindow):
         self.system_status.style().polish(self.system_status)
         self.system_status.update()
         self.footer_status.setText(message)
-        self.log.appendPlainText(message)
+        # Device-owned status transitions belong to their sensor source only;
+        # generic application messages remain SYSTEM.  The footer still shows
+        # every status, while the log panel avoids two identical lines.
+        source = self._status_source(message)
+        self._append_status_record(
+            message, source if source != LogSource.SYSTEM else LogSource.SYSTEM, state)
         self.overview_page.set_activity(message, state)
         self.update_sensor_statuses()
+
+    def _append_status_record(self, message, source, state=None):
+        """Append a status once per source while preserving severity."""
+        source = LogSource.coerce(source)
+        records = self.log_bus.snapshot(source=source)
+        if records and records[-1].message == message:
+            return
+        level = {
+            "error": LogLevel.ERROR,
+            "warning": LogLevel.WARNING,
+        }.get(state or self._status_state(message), LogLevel.INFO)
+        self.log_bus.append(message, source, level)
+
+    @staticmethod
+    def _status_source(message):
+        """Infer the owning sensor for human-readable status transitions.
+
+        Raw process output already carries an explicit source.  This mapping
+        covers lifecycle/status text sent through ``set_status`` while leaving
+        generic application messages in SYSTEM.  It is deliberately ordered
+        so radar point-cloud messages are not mistaken for LiDAR output.
+        """
+        text = str(message or "").lower()
+        radar_markers = (
+            "毫米波", "ars548", "角反", "nebula", "/radar/",
+            "radar", "continental",
+        )
+        lidar_markers = (
+            "激光雷达", "at128", "lidar", "hesai", "rosbag", "/hesai/",
+        )
+        camera_markers = (
+            "相机", "mvs", "内参", "棋盘", "增益", "图像", "camera",
+        )
+        if any(marker in text for marker in radar_markers):
+            return LogSource.RADAR
+        if any(marker in text for marker in lidar_markers):
+            return LogSource.LIDAR
+        # Generic radar messages belong to ARS548 only after the more
+        # specific LiDAR markers have been checked (激光雷达 contains 雷达).
+        if "雷达" in text:
+            return LogSource.RADAR
+        if any(marker in text for marker in camera_markers):
+            return LogSource.CAMERA
+        return LogSource.SYSTEM
 
     @staticmethod
     def _status_state(message):
@@ -1264,7 +1329,14 @@ class JointCalibrationWindow(QMainWindow):
         """Adapt chrome without changing device state or frame-driven sizing."""
         if not hasattr(self, "sidebar"):
             return
-        compact = (self.width() < 1180 if self._sidebar_collapsed_override is None
+        # Breakpoints use Qt logical pixels.  Qt already maps physical DPI to
+        # logical coordinates, so the same thresholds work at 100–200% scale
+        # without hard-coding a monitor's physical resolution.
+        logical_width = self.width()
+        # Keep navigation labels readable on ordinary 1000px laptops.  Only
+        # switch to icon-only navigation when the content area genuinely
+        # needs the released width.
+        compact = (logical_width < 960 if self._sidebar_collapsed_override is None
                    else self._sidebar_collapsed_override)
         self._sidebar_collapsed = compact
         sidebar_width = 64 if compact else 188
@@ -1281,8 +1353,37 @@ class JointCalibrationWindow(QMainWindow):
         for button, name in zip(self.page_buttons, (
                 "总览", "相机调试", "毫米波雷达", "激光雷达", "FAST-Calib标定")):
             button.setText("" if compact else name)
-        self.top_subtitle.setVisible(self.width() >= 1300)
-        self.footer_context.setVisible(self.width() >= 1100)
+        self.top_subtitle.setText(
+            "311 LAB  /  MULTI-SENSOR CALIBRATION" if logical_width >= 1300
+            else "311 LAB")
+        self.top_subtitle.setVisible(logical_width >= 720)
+        self.footer_context.setVisible(logical_width >= 1100)
+
+        # Tighten the chrome before the page itself needs a scrollbar.  This
+        # matters on 1280/1366 workstations and on high-DPI laptops where the
+        # available *logical* width is smaller than the panel's pixel width.
+        narrow_chrome = logical_width < 900
+        self.top_layout.setContentsMargins(
+            8 if narrow_chrome else 16,
+            5 if narrow_chrome else 7,
+            8 if narrow_chrome else 16,
+            5 if narrow_chrome else 7)
+        self.top_layout.setSpacing(8 if narrow_chrome else 14)
+        for chip in (self.camera_chip, self.lidar_chip, self.radar_chip):
+            chip.setMinimumWidth(92 if narrow_chrome else 104)
+        self.bottom_layout.setContentsMargins(
+            10 if narrow_chrome else 20,
+            5 if narrow_chrome else 6,
+            10 if narrow_chrome else 20,
+            5 if narrow_chrome else 6)
+        # The page header repeats the persistent top-bar state.  On the
+        # smallest supported desktop widths the page title gets priority.
+        self.system_status.setVisible(logical_width >= 720)
+        self.content_layout.setContentsMargins(
+            8 if narrow_chrome else 16,
+            8 if narrow_chrome else 12,
+            8 if narrow_chrome else 16,
+            8 if narrow_chrome else 12)
         if sidebar_width_changed:
             # Sidebar resizing changes the page viewport without a main-window
             # resize event. Re-evaluate camera breakpoints after Qt lays it out.
@@ -1290,7 +1391,11 @@ class JointCalibrationWindow(QMainWindow):
         # Reserve the scrollbar gutter so adding a vertical second preview
         # cannot bounce the breakpoint between side-by-side and stacked.
         camera_scroll = self.pages.widget(PAGE_CAMERA)
-        available = camera_scroll.width() - camera_scroll.verticalScrollBar().sizeHint().width()
+        # Use the actual viewport and reserve the style's scrollbar gutter.  A
+        # second preview must stack before that gutter makes the page bounce
+        # between the two modes during a resize.
+        available = (camera_scroll.viewport().width() -
+                     camera_scroll.verticalScrollBar().sizeHint().width())
         stacked = available < 720
         if getattr(self, "_camera_previews_stacked", None) != stacked:
             self._camera_previews_stacked = stacked
@@ -1307,6 +1412,27 @@ class JointCalibrationWindow(QMainWindow):
 
     def on_lidar_status(self, message):
         self.set_status(message)
+
+    def _log_sensor_status(self, key, value, detail, state, source):
+        """Record one debounced device transition under its sensor source."""
+        source = LogSource.coerce(source)
+        existing = self.log_bus.snapshot(source=source)
+        # A detailed lifecycle message has already been mirrored by
+        # ``set_status`` (or emitted by a driver process).  Keep that message
+        # instead of appending a second, shorter health-summary line.
+        if existing and existing[-1].context != "sensor-state":
+            return
+        signature = (str(value), str(detail), str(state))
+        if self._last_sensor_log_statuses.get(key) == signature:
+            return
+        self._last_sensor_log_statuses[key] = signature
+        level = {
+            "error": LogLevel.ERROR,
+            "warning": LogLevel.WARNING,
+            "offline": LogLevel.WARNING,
+        }.get(str(state), LogLevel.INFO)
+        self.log_bus.append(
+            f"{value}：{detail}", source, level, context="sensor-state")
 
     def update_sensor_statuses(self):
         if not hasattr(self, "overview_page"):
@@ -1333,6 +1459,8 @@ class JointCalibrationWindow(QMainWindow):
         self.camera_chip.setToolTip(camera_detail)
         self.overview_page.set_sensor_state(
             "camera", camera_value, camera_detail, camera_state)
+        self._log_sensor_status(
+            "camera", camera_value, camera_detail, camera_state, LogSource.CAMERA)
 
         radar_running = any(
             process is not None and process.state() != QProcess.NotRunning
@@ -1359,6 +1487,8 @@ class JointCalibrationWindow(QMainWindow):
         self.radar_chip.set_state(radar_value, radar_state)
         self.overview_page.set_sensor_state(
             "radar", radar_value, radar_detail, radar_state)
+        self._log_sensor_status(
+            "radar", radar_value, radar_detail, radar_state, LogSource.RADAR)
 
         # Running a worker is not proof of receiving data. Follow the same
         # stream presentation as the page, including first-frame wait, errors,
@@ -3146,6 +3276,7 @@ def main():
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
     app = QApplication(sys.argv[:1])
     apply_theme(app)
+    app.setWindowIcon(lab_brand_icon())
     window = JointCalibrationWindow(args)
     window.showMaximized()
     return app.exec_()

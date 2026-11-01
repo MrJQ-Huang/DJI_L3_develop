@@ -1,4 +1,11 @@
-"""Mist-glass/cobalt palette shared by the workbench and standalone tools."""
+"""Shared visual tokens for the lab workbench and standalone tools.
+
+The UI uses a polar-white glass surface, while the Xidian Hangzhou Institute
+automotive-electronics lab identity is carried by a small set of cobalt/cyan
+tokens.  Keeping those tokens here makes it possible for pages and widgets to
+use the lab language without copying colours (or baking the complete badge
+logo into every view).
+"""
 from string import Template
 from pathlib import Path
 
@@ -18,7 +25,61 @@ COLORS = {
     "canvas": "#EEF3FA", "canvas_text": "#536174", "canvas_title": "#202938",
     "plot_grid": "#DEE4ED", "plot_grid_major": "#C5CFDD", "plot_outline": "#CDD6E2",
     "axis_x": "#C43C4C", "axis_y": "#218153", "axis_z": "#2457E6",
+    # Lab identity tokens.  ``primary`` remains the compatibility alias used
+    # by existing widgets; these names are intentionally more explicit for
+    # new branded components.
+    "lab_navy": "#123B72", "lab_deep": "#0B2A55",
+    "lab_cobalt": "#2457E6", "lab_cyan": "#20C7E8",
+    "lab_ice": "#F4F8FC", "lab_silver": "#D9E6F4",
+    "lab_line": "#7EA6D5", "lab_glow": "#9BDFF0",
+    "lab_muted": "#496886",
+    # Sensor accents are kept distinct so status chips remain meaningful in
+    # screenshots and at a glance (camera / radar / LiDAR respectively).
+    "camera_accent": "#2457E6", "radar_accent": "#1686C7",
+    "lidar_accent": "#20AFCB",
 }
+
+# Public identity metadata used by the shell, reports and export dialogs.  A
+# small dictionary is preferable to embedding Chinese strings in QSS and
+# lets downstream tools render a compact mark or the full lab identity.
+BRAND = {
+    "mark": "311",
+    "lab_name": "汽车电子所 · 311实验室",
+    "institution": "西电杭州研究院",
+    "short_name": "311 LAB",
+    "colors": {
+        "navy": COLORS["lab_navy"],
+        "deep": COLORS["lab_deep"],
+        "cobalt": COLORS["lab_cobalt"],
+        "cyan": COLORS["lab_cyan"],
+        "ice": COLORS["lab_ice"],
+        "silver": COLORS["lab_silver"],
+    },
+}
+
+# Semantic sensor styling for reusable badges, status rows and small marks.
+# Widgets may use ``sensor_brand("lidar")`` rather than depending on a page's
+# stylesheet implementation.  The fallback keeps unknown plugin names safe.
+SENSOR_BRAND = {
+    "camera": {"label": "CAMERA", "accent": COLORS["camera_accent"], "glyph": "camera"},
+    "radar": {"label": "RADAR", "accent": COLORS["radar_accent"], "glyph": "radar"},
+    "lidar": {"label": "LIDAR", "accent": COLORS["lidar_accent"], "glyph": "lidar"},
+}
+
+# Logical-pixel dimensions, kept modest for laptop/high-DPI window layouts.
+RADII = {"radius_panel": "10px", "radius_inset": "7px", "radius_control": "5px"}
+
+
+def sensor_brand(sensor):
+    """Return a copy of the semantic token set for *sensor*.
+
+    The copy prevents a page from accidentally mutating global theme state;
+    normalising the name also accepts ``LiDAR``/``RADAR`` from device APIs.
+    """
+    key = str(sensor or "").strip().lower().replace("-", "")
+    if key in {"laser", "laserradar", "pointcloud"}:
+        key = "lidar"
+    return dict(SENSOR_BRAND.get(key, {"label": "SENSOR", "accent": COLORS["lab_cobalt"], "glyph": "sensor"}))
 
 # Translucency is confined to UI surfaces over this app's own static backdrop.
 # No OS compositor blur, live-frame blur, graphics effects or extra render loop.
@@ -41,6 +102,18 @@ MATERIALS = {
         "stop:0 rgba(230,240,253,176), stop:1 rgba(218,232,250,108))"),
     "glass_edge": "rgba(131,159,197,135)",
     "glass_highlight": "rgba(255,255,255,245)",
+    # Branding surfaces.  These are deliberately subtle so they enrich the
+    # existing glass treatment without competing with camera/point-cloud data.
+    "brand_backdrop": (
+        "qlineargradient(x1:0, y1:0, x2:1, y2:1, "
+        "stop:0 #EEF5FC, stop:0.48 #E4EEF9, stop:1 #D7E7F6)"),
+    "brand_ribbon": (
+        "qlineargradient(x1:0, y1:0, x2:1, y2:0, "
+        "stop:0 rgba(18,59,114,230), stop:0.68 rgba(36,87,230,220), "
+        "stop:1 rgba(32,199,232,196))"),
+    "brand_inset": "rgba(36,87,230,20)",
+    "brand_watermark": "rgba(18,59,114,18)",
+    "brand_axis": "rgba(32,199,232,115)",
 }
 
 # Dimensions are Qt logical pixels. Keep page-local overrides out of the UI.
@@ -54,10 +127,25 @@ QWidget#topBar, QWidget#bottomBar, QWidget#sidebar { background: $glass_chrome; 
 QWidget#topBar { border-bottom: 1px solid $glass_edge; }
 QWidget#bottomBar { border-top: 1px solid $glass_highlight; }
 QWidget#sidebar { border-right: 1px solid $glass_highlight; }
-QLabel#topBarTitle { font-size: 18px; font-weight: 700; }
+QLabel#topBarTitle { color: $lab_navy; font-size: 18px; font-weight: 700; }
 QLabel#brandTitle, QLabel#topBarSubtitle, QLabel#pageKicker, QLabel#overviewEyebrow,
 QLabel#fastCalibEyebrow, QLabel#lidarEyebrow, QLabel#sensorTag, QLabel#radarRangeEyebrow {
     color: $muted; font-size: 11px; font-weight: 600; letter-spacing: 1px;
+}
+QLabel#brandTitle { color: $lab_navy; letter-spacing: 1.5px; }
+QWidget#labIdentity { background: transparent; border: none; }
+QLabel#labMark { color: $lab_navy; font-size: 28px; font-weight: 800; letter-spacing: -1px; }
+QLabel#labName { color: $lab_navy; font-size: 13px; font-weight: 700; }
+QLabel#labInstitution, QLabel#labCaption { color: $lab_muted; font-size: 11px; }
+QLabel#labCaption { letter-spacing: 0.6px; }
+QFrame#labSeparator { background: $lab_cyan; border: none; border-radius: 1px; }
+QFrame#brandPanel { background: $glass_panel; border: 1px solid $glass_edge; border-radius: $radius_panel; }
+QFrame#brandRibbon { background: $brand_ribbon; border: none; border-radius: $radius_inset; }
+QFrame#brandRibbon QLabel { color: $primary_text; }
+QLabel#labBadge {
+    background: $brand_inset; color: $lab_navy; border: 1px solid rgba(36,87,230,38);
+    border-radius: $radius_control; padding: 3px 7px; font-size: 10px; font-weight: 700;
+    letter-spacing: 0.6px;
 }
 QLabel#pageTitle { font-size: 23px; font-weight: 700; }
 QLabel#panelTitle, QLabel#sectionTitle, QLabel#overviewTitle, QLabel#fastCalibTitle,
@@ -77,14 +165,35 @@ QFrame#sensorCard, QFrame#cameraSlot, QFrame#radarRangePanel,
 QFrame#fastCalibLivePanel, QFrame#fastCalibConfigPanel, QFrame#fastCalibActionPanel,
 QFrame#fastCalibLogPanel, QFrame#lidarPanel, QFrame#lidarConfigPanel,
 QFrame#lidarTelemetryPanel, QFrame#lidarViewPanel, QFrame#lidarRosbagPanel {
-    background: $glass_panel; border: 1px solid $glass_edge; border-radius: 10px;
+    background: $glass_panel; border: 1px solid $glass_edge; border-radius: $radius_panel;
     border-top-color: $glass_highlight; border-left-color: $glass_highlight;
 }
 QFrame#overviewBanner, QFrame#overviewHeader, QFrame#statusStrip, QFrame#sharedLogPanel,
 QFrame#fastCalibHero, QFrame#fastCalibStatusPanel, QFrame#fastCalibMetricCell,
+QFrame#fastCalibContextCell,
 QFrame#lidarMetricCell, QFrame#lidarSummaryPanel {
-    background: $glass_inset; border: 1px solid $glass_edge; border-top-color: $glass_highlight; border-radius: 7px;
+    background: $glass_inset; border: 1px solid $glass_edge; border-top-color: $glass_highlight; border-radius: $radius_inset;
 }
+QFrame#overviewHealthPanel {
+    background: $glass_inset; border: 1px solid $glass_edge; border-top-color: $glass_highlight;
+    border-radius: 8px;
+}
+QFrame#overviewHealthCard {
+    background: rgba(255,255,255,118); border: 1px solid rgba(131,159,197,110);
+    border-radius: 6px; border-top-color: rgba(255,255,255,205);
+}
+QFrame#overviewHealthCard[state="online"] { border-color: $success_border; }
+QFrame#overviewHealthCard[state="warning"] { border-color: $border_hover; }
+QFrame#overviewHealthCard[state="error"] { border-color: $danger_border; }
+QLabel#healthPanelTitle { font-size: 14px; font-weight: 700; }
+QLabel#healthPanelHint, QLabel#healthUpdated { color: $muted; font-size: 11px; }
+QLabel#healthTitle { color: $muted; font-size: 11px; font-weight: 700; letter-spacing: 0.4px; }
+QLabel#healthState { color: $muted; font-size: 11px; font-weight: 600; }
+QLabel#healthState[state="online"] { color: $success; }
+QLabel#healthState[state="warning"] { color: $warning; }
+QLabel#healthState[state="error"] { color: $error; }
+QLabel#healthMetric { color: $text; font-family: "DejaVu Sans Mono", monospace; font-size: 16px; font-weight: 700; }
+QLabel#healthDetail { color: $muted; font-size: 11px; }
 QLabel#lidarConfigTitle { font-size: 15px; font-weight: 600; }
 QLabel#lidarConfigHint, QLabel#lidarTelemetryHint, QLabel#lidarInfoKey { color: $muted; font-size: 12px; }
 QLabel#lidarInfoValue, QLabel#lidarRosbagStatus { color: $text; font-size: 12px; }
@@ -98,8 +207,14 @@ QLabel#lidarStatusDot[tone="neutral"] { background: $muted; }
 QLabel#lidarStatusDot[tone="error"] { background: $error; }
 QLabel#lidarStatusDot[tone="stale"] { background: $warning; }
 QFrame#cameraSlot[availability="connected"] { border-color: $success_border; }
-QFrame#cameraSlot[availability="unavailable"] { border-color: $danger_border; }
+/* An unavailable SDK is actionable, but six red frames turn an offline
+   startup into a wall of alarms.  Keep the state dot/tooltip semantic and
+   reserve the red border for an actual per-camera fault. */
+QFrame#cameraSlot[availability="unavailable"] { border-color: $border; }
 QFrame#statusChip, QFrame#stateMark { background: $glass_inset; border: 1px solid $glass_edge; border-radius: 6px; }
+QFrame#statusChip[sensor="camera"] { border-top: 2px solid $camera_accent; }
+QFrame#statusChip[sensor="radar"] { border-top: 2px solid $radar_accent; }
+QFrame#statusChip[sensor="lidar"] { border-top: 2px solid $lidar_accent; }
 QLabel#chipValue, QLabel#stateText { font-size: 12px; font-weight: 600; }
 QLabel#statusDot, QLabel#stateDot { background: $muted; border-radius: 3px; }
 QFrame#statusChip[state="online"] QLabel#statusDot, QLabel#stateDot[state="online"] { background: $success; }
@@ -115,6 +230,15 @@ QLabel[state="error"], QLabel[state="bad"], QLabel[state="offline"] { color: $er
 QLabel#statusBadge[state="warning"], QLabel#fastCalibState[state="warning"] { color: $warning; }
 QLabel#statusBadge[state="online"], QLabel#fastCalibState[state="online"] { color: $success; }
 QLabel#statusBadge[state="error"], QLabel#fastCalibState[state="error"] { color: $error; }
+QFrame#fastCalibContextCell { background: rgba(247,251,255,150); border-radius: 7px; }
+QLabel#fastCalibContextTitle, QLabel#fastCalibContextDetail,
+QLabel#fastCalibContextHint { color: $muted; font-size: 11px; }
+QLabel#fastCalibContextValue { color: $text; font-size: 14px; font-weight: 700; }
+QLabel#fastCalibContextValue[state="good"] { color: $success; }
+QLabel#fastCalibContextValue[state="warning"] { color: $warning; }
+QLabel#fastCalibContextValue[state="error"] { color: $error; }
+QProgressBar#fastCalibStageProgress { border: none; background: $border; border-radius: 2px; }
+QProgressBar#fastCalibStageProgress::chunk { background: $accent; border-radius: 2px; }
 QLabel#readout, QLabel#fastCalibReadout, QLabel#lidarReadout {
     background: $glass_inset; border: 1px solid $glass_edge; border-radius: 5px; padding: 5px 8px; color: $muted;
 }
@@ -147,10 +271,14 @@ QPushButton#navButton {
 }
 QPushButton#navButton:hover { background: $subtle; color: $text; }
 QPushButton#navButton:checked { background: $raised; color: $accent; border-left: 3px solid $accent; }
+/* Cyan is a thin brand accent only; cobalt remains the readable text colour. */
+QPushButton#navButton:checked { border-left-color: $lab_cyan; }
 QPushButton#sidebarToggle { color: $muted; padding: 4px 6px; min-height: 22px; }
 QPushButton#sidebarToggle:checked { background: $surface; border-color: $border; }
 QPushButton#sidebarToggle:hover, QPushButton#sidebarToggle:focus { color: $accent; border-color: $accent; }
 QPushButton#slotAction, QPushButton#matrixAction, QPushButton#sensorAction { padding: 4px 8px; min-height: 18px; font-size: 12px; }
+QPushButton#healthToggle { padding: 4px 8px; min-height: 18px; font-size: 12px; }
+QPushButton#healthToggle:checked { color: $accent; border-color: $accent; background: $pressed; }
 QLabel#fastCalibState { background: transparent; border: none; padding: 3px 0; }
 QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {
     background: $navigation; border: 1px solid $border; border-radius: 4px; padding: 5px 7px;
@@ -210,7 +338,7 @@ QMenu { background: $surface; color: $text; border: 1px solid $border; }
 QMenu::item:selected { background: $raised; }
 QProgressBar { border: 1px solid $border; border-radius: 4px; background: $navigation; text-align: center; }
 QProgressBar::chunk { background: $primary; }
-""").substitute({**COLORS, **MATERIALS}, arrow_up=(_ASSETS / "chevron-up.svg").as_posix(),
+""").substitute({**COLORS, **MATERIALS, **RADII}, arrow_up=(_ASSETS / "chevron-up.svg").as_posix(),
                 arrow_down=(_ASSETS / "chevron-down.svg").as_posix(),
                 check_icon=(_ASSETS / "check.svg").as_posix())
 

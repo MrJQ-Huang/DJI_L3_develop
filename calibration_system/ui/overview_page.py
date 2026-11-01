@@ -1,6 +1,7 @@
 """Dense, real-status overview for the multi-sensor calibration workbench."""
 
 import time
+from pathlib import Path
 
 from PyQt5.QtCore import QRect, QSize, QTimer, Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QImage, QPainter
@@ -52,6 +53,201 @@ class _StateMark(QFrame):
         self.dot.setProperty("state", state)
         _repolish(self)
         _repolish(self.dot)
+
+
+class _HealthCard(QFrame):
+    """One compact, honest health readout for the overview page.
+
+    The overview deliberately keeps health metadata separate from the live
+    camera pixels.  A card can therefore be updated from a mocked owner in
+    tests, while a missing hardware backend remains visibly ``未检查`` rather
+    than being presented as online.
+    """
+
+    def __init__(self, key, title, parent=None):
+        super().__init__(parent)
+        self.setObjectName("overviewHealthCard")
+        self.setProperty("healthKey", key)
+        self.setProperty("state", "neutral")
+        layout = QVBoxLayout(self)
+        self._layout = layout
+        layout.setContentsMargins(10, 7, 10, 7)
+        layout.setSpacing(2)
+        heading = QHBoxLayout()
+        heading.setContentsMargins(0, 0, 0, 0)
+        heading.setSpacing(5)
+        self.title = QLabel(title)
+        self.title.setObjectName("healthTitle")
+        heading.addWidget(self.title)
+        heading.addStretch(1)
+        self.state = QLabel("未检查")
+        self.state.setObjectName("healthState")
+        heading.addWidget(self.state)
+        layout.addLayout(heading)
+        self.metric = QLabel("--")
+        self.metric.setObjectName("healthMetric")
+        layout.addWidget(self.metric)
+        self.detail = QLabel("等待状态采集")
+        self.detail.setObjectName("healthDetail")
+        # Keep the summary band shallow at 1280×720 and below.  The full
+        # diagnostic text remains available through the card tooltip.
+        self.detail.setWordWrap(False)
+        self.detail.setMaximumHeight(18)
+        self.detail.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        layout.addWidget(self.detail)
+        self.setMinimumHeight(0)
+        self.setMaximumHeight(68)
+
+    def set_health(self, state, metric, detail):
+        state = str(state or "未检查")
+        metric = str(metric or "--")
+        detail = str(detail or "")
+        tone = {"在线": "online", "已连接": "online", "可用": "online", "正常": "online",
+                "部分在线": "warning", "启动中": "warning", "检查中": "warning",
+                "数据中断": "warning", "待连接": "warning", "未检测到": "warning",
+                "未检查": "neutral", "未启动": "neutral",
+                "未发现": "warning", "异常": "error", "不可用": "error"}.get(
+                    state, "neutral")
+        changed = (self.state.text(), self.metric.text(), self.detail.text(),
+                   self.property("state")) != (state, metric, detail, tone)
+        self.state.setText(state)
+        self.metric.setText(metric)
+        self.detail.setText(detail)
+        self.setToolTip(f"{self.title.text()}：{state} · {metric}\n{detail}")
+        # Keep QSS semantic selectors simple: online/good, warning, error and
+        # neutral are the same vocabulary used by the shell status chips.
+        self.setProperty("state", tone)
+        self.state.setProperty("state", tone)
+        if changed:
+            _repolish(self)
+            _repolish(self.state)
+
+    def set_compact(self, compact):
+        """Use a single glanceable row on short logical-height screens."""
+        compact = bool(compact)
+        self.detail.setVisible(not compact)
+        # The metric and full diagnostic detail remain in the tooltip; keeping
+        # only title + state in the short row preserves the six-camera wall.
+        self.metric.setVisible(not compact)
+        self._layout.setContentsMargins(4 if compact else 10,
+                                        1 if compact else 7,
+                                        4 if compact else 10,
+                                        1 if compact else 7)
+        self._layout.setSpacing(0 if compact else 2)
+        self.setMinimumHeight(0)
+        self.setMaximumHeight(24 if compact else 68)
+        self.setProperty("compact", compact)
+        _repolish(self)
+
+
+class _HealthSummary(QFrame):
+    """Responsive five-card device/host health summary."""
+
+    KEYS = ("camera", "lidar", "radar", "ros", "network")
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("overviewHealthPanel")
+        self.setMinimumSize(0, 0)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        outer = QVBoxLayout(self)
+        self._outer_layout = outer
+        outer.setContentsMargins(10, 7, 10, 8)
+        outer.setSpacing(6)
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        title = QLabel("设备健康")
+        title.setObjectName("healthPanelTitle")
+        header.addWidget(title)
+        subtitle = QLabel("实时链路 · 心跳 · 主机环境")
+        subtitle.setObjectName("healthPanelHint")
+        self.hint = subtitle
+        header.addWidget(subtitle)
+        header.addStretch(1)
+        self.updated = QLabel("最后更新 --")
+        self.updated.setObjectName("healthUpdated")
+        header.addWidget(self.updated)
+        outer.addLayout(header)
+        self.host = QWidget(self)
+        self.host.setObjectName("overviewHealthHost")
+        self.grid = QGridLayout(self.host)
+        self.grid.setContentsMargins(0, 0, 0, 0)
+        self.grid.setHorizontalSpacing(6)
+        self.grid.setVerticalSpacing(6)
+        outer.addWidget(self.host)
+        titles = {"camera": "Camera", "lidar": "LiDAR", "radar": "Radar",
+                  "ros": "ROS 2", "network": "网卡"}
+        self.cards = {}
+        for key in self.KEYS:
+            card = _HealthCard(key, titles[key], self.host)
+            card.setMinimumWidth(0)
+            card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+            self.cards[key] = card
+        self._columns = 0
+        self._compact = False
+        self._expanded = False
+        self._relayout(5)
+        # The six-camera wall is the primary overview task.  Health details
+        # remain available through the header drawer without shrinking those
+        # six previews on a short display.
+        self.setVisible(False)
+
+    def _relayout(self, columns):
+        columns = max(1, min(len(self.cards), int(columns)))
+        if columns == self._columns and self.grid.count() == len(self.cards):
+            # The first call has a populated layout but still needs geometry
+            # assignment; only skip if every item already occupies its target.
+            positions = [self.grid.getItemPosition(i)[:2]
+                         for i in range(self.grid.count())]
+            expected = [(i // columns, i % columns)
+                        for i in range(len(self.cards))]
+            if positions == expected:
+                return
+        while self.grid.count():
+            item = self.grid.takeAt(0)
+            if item.widget() is not None:
+                item.widget().setParent(self.host)
+        cards = list(self.cards.values())
+        for index, card in enumerate(cards):
+            self.grid.addWidget(card, index // columns, index % columns)
+        for column in range(columns):
+            self.grid.setColumnStretch(column, 1)
+        self._columns = columns
+
+    def resizeEvent(self, event):
+        width = max(0, self.width())
+        columns = 5 if width >= 680 else 3 if width >= 480 else 2 if width >= 360 else 1
+        window = self.window()
+        compact = bool(window and window.height() <= 720)
+        if compact != self._compact:
+            self._compact = compact
+            self._outer_layout.setContentsMargins(6 if compact else 10,
+                                                   4 if compact else 7,
+                                                   6 if compact else 10,
+                                                   5 if compact else 8)
+            self._outer_layout.setSpacing(3 if compact else 6)
+            self.hint.setVisible(not compact)
+            self.updated.setVisible(not compact)
+            for card in self.cards.values():
+                card.set_compact(compact)
+        self._relayout(columns)
+        super().resizeEvent(event)
+
+    def set_health(self, key, state, metric, detail):
+        card = self.cards.get(key)
+        if card is not None:
+            card.set_health(state, metric, detail)
+
+    def set_expanded(self, expanded):
+        """Open or close the health drawer without changing camera ownership."""
+        self._expanded = bool(expanded)
+        self.setVisible(self._expanded)
+
+    def is_expanded(self):
+        return self._expanded
+
+    def set_updated(self):
+        self.updated.setText(time.strftime("最后更新 %H:%M:%S"))
 
 
 class _CameraPreview(QWidget):
@@ -166,12 +362,15 @@ class _CameraMatrix(QFrame):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("cameraMatrixPanel")
+        self.setMinimumSize(0, 0)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         layout = QVBoxLayout(self)
+        self._layout = layout
         layout.setContentsMargins(8, 6, 8, 8)
         layout.setSpacing(6)
 
         self.header = QWidget(self)
+        self.header.setMinimumSize(0, 0)
         header = QHBoxLayout(self.header)
         header.setContentsMargins(0, 0, 0, 0)
         header.setSpacing(10)
@@ -191,27 +390,96 @@ class _CameraMatrix(QFrame):
         self.header.sensors_button.setObjectName("matrixAction")
         self.header.sensors_button.setToolTip("启用六路相机、AT128 和 ARS548")
         header.addWidget(self.header.sensors_button)
+        self.health_toggle = QPushButton("设备健康")
+        self.health_toggle.setObjectName("healthToggle")
+        self.health_toggle.setCheckable(True)
+        self.health_toggle.setToolTip("展开设备健康抽屉：实时链路、心跳和主机环境")
+        self.health_toggle.clicked.connect(self._toggle_health_summary)
+        header.addWidget(self.health_toggle)
         layout.addWidget(self.header)
+
+        # A single compact health band replaces the former repeated sensor
+        # cards while keeping six live camera tiles as the visual focus.
+        self.health_summary = _HealthSummary(self)
+        # Public alias used by OverviewPage and offline GUI tests.
+        self.health_summary.setObjectName("overviewHealthPanel")
+        layout.addWidget(self.health_summary)
 
         self.matrix_host = QWidget(self)
         self.matrix_host.setObjectName("cameraMatrixHost")
+        self.matrix_host.setMinimumSize(0, 0)
         self.grid = QGridLayout(self.matrix_host)
         self.grid.setContentsMargins(0, 0, 0, 0)
         self.grid.setHorizontalSpacing(6)
         self.grid.setVerticalSpacing(6)
         layout.addWidget(self.matrix_host, 1)
         self.slots = []
-        self._columns = 3
+        self._columns = 0
         for index in range(6):
             slot = _CameraSlot(index + 1, self.matrix_host)
             slot.activated.connect(self.activated)
             slot.connection_requested.connect(self.connection_requested)
             self.slots.append(slot)
-            self.grid.addWidget(slot, index // 3, index % 3)
-        for row in range(2):
-            self.grid.setRowStretch(row, 1)
+        self._relayout_slots(3)
+
+    def _toggle_health_summary(self, checked):
+        self.health_summary.set_expanded(checked)
+        self.health_toggle.setText("设备健康 ▾" if checked else "设备健康")
+
+    def resizeEvent(self, event):
+        compact = bool(self.window() and self.window().height() <= 720)
+        self._layout.setContentsMargins(4 if compact else 8,
+                                        3 if compact else 6,
+                                        4 if compact else 8,
+                                        3 if compact else 8)
+        self._layout.setSpacing(3 if compact else 6)
+        self.grid.setVerticalSpacing(3 if compact else 6)
+        self.grid.setHorizontalSpacing(4 if compact else 6)
+        # Preserve a readable preview tile on laptop widths.  The main window
+        # has less room than a standalone OverviewPage because the navigation
+        # rail and page chrome remain visible.
+        width = self.matrix_host.width()
+        # At short heights keep two rows so the six-camera wall remains
+        # glanceable; only narrow, tall workspaces switch to two columns.
+        columns = (3 if width >= 760 or self.height() <= 520
+                   else 2 if width >= 520 else 1)
+        self._relayout_slots(columns)
+        QTimer.singleShot(0, self._relayout_to_available_width)
+        super().resizeEvent(event)
+
+    def _relayout_to_available_width(self):
+        if not self.isVisible():
+            return
+        width = self.matrix_host.width()
+        columns = (3 if width >= 760 or self.height() <= 520
+                   else 2 if width >= 520 else 1)
+        self._relayout_slots(columns)
+
+    def _relayout_slots(self, columns):
+        columns = max(1, min(3, int(columns)))
+        if columns == self._columns and self.grid.count() == len(self.slots):
+            positions = [self.grid.getItemPosition(i)[:2]
+                         for i in range(self.grid.count())]
+            expected = [(i // columns, i % columns)
+                        for i in range(len(self.slots))]
+            if positions == expected:
+                return
+        while self.grid.count():
+            item = self.grid.takeAt(0)
+            if item.widget() is not None:
+                item.widget().setParent(self.matrix_host)
+        for row in range(4):
+            self.grid.setRowStretch(row, 0)
         for column in range(3):
+            self.grid.setColumnStretch(column, 0)
+        for index, slot in enumerate(self.slots):
+            self.grid.addWidget(slot, index // columns, index % columns)
+        rows = (len(self.slots) + columns - 1) // columns
+        for row in range(rows):
+            self.grid.setRowStretch(row, 1)
+        for column in range(columns):
             self.grid.setColumnStretch(column, 1)
+        self._columns = columns
 
     def set_state(self, value, detail, state="neutral"):
         self.summary.setToolTip(f"{value}\n{detail}")
@@ -243,7 +511,9 @@ class OverviewPage(QWidget):
             if 1 <= position <= 6:
                 self._slot_serials[position - 1] = serial
         self._frames = {}
+        self._sensor_states = {}
         self.setObjectName("overviewPage")
+        self.setMinimumSize(0, 0)
         self._camera_sensor_state = ("待连接", "等待设备状态", "neutral")
         layout = ViewportLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -260,6 +530,11 @@ class OverviewPage(QWidget):
         self._camera_refresh_timer.setInterval(200)
         self._camera_refresh_timer.timeout.connect(self._refresh_camera_slots)
         self._camera_refresh_timer.start()
+        self._health_refresh_timer = QTimer(self)
+        self._health_refresh_timer.setInterval(500)
+        self._health_refresh_timer.timeout.connect(self._refresh_health_summary)
+        self._health_refresh_timer.start()
+        QTimer.singleShot(0, self._refresh_health_summary)
 
     def _owner_window(self):
         """Return the existing main window that owns real device state."""
@@ -462,11 +737,105 @@ class OverviewPage(QWidget):
             visible_connected, sorted(serial for serial in entries if serial not in self._slot_serials))
 
     def set_sensor_state(self, key, value, detail, state="neutral"):
-        """Non-camera status belongs to the shell's existing top-right chips."""
+        """Share shell status chips with the overview health band.
+
+        ``main_window`` remains the single owner of device lifecycle state;
+        this page only presents the latest status and derives a compact metric.
+        """
+        self._sensor_states[key] = (str(value), str(detail), str(state))
         if key == "camera":
             self._camera_sensor_state = (value, detail, state)
             self.camera_matrix.set_state(value, detail, state)
             self._refresh_camera_slots()
+        self._refresh_health_summary()
+
+    @staticmethod
+    def _network_health():
+        """Return host link state without probing or changing the network."""
+        net_root = Path("/sys/class/net")
+        if not net_root.is_dir():
+            return "未检查", "--", "当前系统无法读取网卡状态"
+        interfaces = []
+        active = []
+        for entry in sorted(net_root.iterdir()):
+            if entry.name == "lo":
+                continue
+            interfaces.append(entry.name)
+            try:
+                if (entry / "operstate").read_text(encoding="ascii").strip() == "up":
+                    active.append(entry.name)
+            except (OSError, UnicodeError):
+                continue
+        if active:
+            return "在线", f"{len(active)} 个活动接口", "、".join(active[:3])
+        if interfaces:
+            return "未连接", f"发现 {len(interfaces)} 个接口", "等待有线或 USB 网口链路"
+        return "未发现", "0 个接口", "请检查网卡驱动和 USB 网口"
+
+    @staticmethod
+    def _format_sensor_metric(owner, key, fallback):
+        """Optionally expose owner-provided heartbeat/latency metadata."""
+        health = getattr(owner, "sensor_health", None)
+        if isinstance(health, dict):
+            item = health.get(key)
+            if isinstance(item, dict):
+                heartbeat = item.get("heartbeat") or item.get("last_heartbeat")
+                latency = item.get("latency_ms")
+                bits = []
+                if heartbeat is not None:
+                    bits.append(f"心跳 {heartbeat}")
+                if latency is not None:
+                    bits.append(f"延迟 {latency} ms")
+                if bits:
+                    return " · ".join(bits)
+        return fallback
+
+    def _refresh_health_summary(self):
+        if not hasattr(self, "camera_matrix"):
+            return
+        owner = self._owner_window()
+        summary = self.camera_matrix.health_summary
+        connected = len(self._connected_serials())
+        camera_value, camera_detail, _camera_state = self._sensor_states.get(
+            "camera", self._camera_sensor_state)
+        camera_metric = self._format_sensor_metric(owner, "camera", f"{connected} / 6 路")
+        if connected or camera_value in ("已连接", "在线"):
+            camera_health = "在线"
+            camera_detail = f"{connected} 台已连接 · {camera_detail}"
+        elif camera_value in ("枚举失败", "不可用"):
+            camera_health = "异常" if camera_value == "不可用" else "检查中"
+        elif camera_value in ("连接处理中", "待连接"):
+            camera_health = "启动中" if camera_value == "连接处理中" else "待连接"
+        else:
+            camera_health = "未检查"
+        summary.set_health("camera", camera_health, camera_metric, camera_detail)
+
+        for key, title in (("lidar", "LiDAR"), ("radar", "Radar")):
+            value, detail, _state = self._sensor_states.get(
+                key, ("未启动", f"等待 {title} 连接", "neutral"))
+            if value in ("在线", "标定预览", "回放中"):
+                health = "在线"
+            elif value in ("采集异常", "异常", "不可用"):
+                health = "异常"
+            elif value in ("等待数据", "连接中", "启动中", "检测中", "数据中断", "回放等待"):
+                health = "启动中" if value in ("连接中", "启动中", "检测中") else "数据中断"
+            else:
+                health = "未启动"
+            metric = self._format_sensor_metric(owner, key, value)
+            summary.set_health(key, health, metric, detail)
+
+        ros_override = getattr(owner, "ros_health", None)
+        if isinstance(ros_override, (tuple, list)) and len(ros_override) >= 3:
+            summary.set_health("ros", ros_override[0], ros_override[1], ros_override[2])
+        else:
+            ros_setup = Path("/opt/ros/humble/setup.bash")
+            summary.set_health(
+                "ros", "可用" if ros_setup.is_file() else "未检查",
+                "Humble 环境" if ros_setup.is_file() else "--",
+                "已发现 ROS 2 环境；节点心跳在启动采集后显示" if ros_setup.is_file()
+                else "启动自检时检查 ROS 2 环境")
+        summary.set_health("network", *self._network_health())
+        summary.set_updated()
 
     def set_activity(self, message, state=None):
         """The shell footer and shared log own the latest-activity display."""

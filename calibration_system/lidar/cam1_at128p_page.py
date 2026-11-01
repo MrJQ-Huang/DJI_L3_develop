@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import json
+import math
 import shlex
 import signal
 from datetime import datetime
@@ -22,6 +23,7 @@ from PyQt5.QtWidgets import (
     QLabel,
     QLineEdit,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -128,6 +130,7 @@ class Cam1At128pCalibPage(QWidget):
         layout.setSpacing(10)
 
         self._build_hero(layout)
+        self._build_context_summary(layout)
         self._build_workspace(layout)
         self._connect_signals()
         self.refresh_summary()
@@ -153,11 +156,84 @@ class Cam1At128pCalibPage(QWidget):
         hero_layout.addWidget(self.state_label, 1)
         parent_layout.addWidget(hero)
 
+    def _build_context_summary(self, parent_layout):
+        """Build the at-a-glance calibration context used by the workbench.
+
+        This row deliberately contains *descriptive state*, rather than another
+        set of controls.  A calibration operator should be able to confirm the
+        selected physical camera, scene, frame direction and quality before
+        pressing an action button.  Values are updated by ``refresh_summary``
+        and selection/stage signals, so the row remains truthful when no
+        hardware is connected.
+        """
+        panel = Panel(self, "fastCalibContextPanel")
+        panel.setMinimumSize(0, 0)
+        layout = QGridLayout(panel)
+        layout.setContentsMargins(10, 7, 10, 7)
+        layout.setHorizontalSpacing(8)
+        layout.setVerticalSpacing(4)
+
+        self.context_values = {}
+        self.context_details = {}
+        context_specs = (
+            ("camera", "当前相机", "未选择", "请从设备列表选择真实序列号"),
+            ("scene", "当前场景", "未开始", "会话中暂无 scene_*"),
+            ("frame", "坐标系", "LiDAR → Camera", "hesai_lidar → camera optical"),
+            ("progress", "标定进度", "1/3 · 输入准备", "选择设备后开始采集"),
+            ("quality", "质量状态", "待检查", "需完成设备、内参和采集检查"),
+        )
+        for index, (key, title, value, detail) in enumerate(context_specs):
+            cell = QFrame(panel)
+            cell.setObjectName("fastCalibContextCell")
+            cell.setMinimumSize(0, 52)
+            cell_layout = QVBoxLayout(cell)
+            cell_layout.setContentsMargins(9, 5, 9, 5)
+            cell_layout.setSpacing(1)
+            title_label = QLabel(title)
+            title_label.setObjectName("fastCalibContextTitle")
+            value_label = QLabel(value)
+            value_label.setObjectName("fastCalibContextValue")
+            value_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            value_label.setToolTip(value)
+            detail_label = QLabel(detail)
+            detail_label.setObjectName("fastCalibContextDetail")
+            detail_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            detail_label.setToolTip(detail)
+            for label in (title_label, value_label, detail_label):
+                label.setMinimumWidth(0)
+                label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+                label.setWordWrap(True)
+            cell_layout.addWidget(title_label)
+            cell_layout.addWidget(value_label)
+            cell_layout.addWidget(detail_label)
+            self.context_values[key] = value_label
+            self.context_details[key] = detail_label
+            layout.addWidget(cell, 0, index)
+            layout.setColumnStretch(index, 1)
+
+        self.context_quality = self.context_values["quality"]
+        self.workflow_stage_progress = QProgressBar(panel)
+        self.workflow_stage_progress.setObjectName("fastCalibStageProgress")
+        self.workflow_stage_progress.setRange(0, 3)
+        self.workflow_stage_progress.setValue(1)
+        self.workflow_stage_progress.setTextVisible(False)
+        self.workflow_stage_progress.setFixedHeight(4)
+        layout.addWidget(self.workflow_stage_progress, 1, 3)
+        self.workflow_tabs_stage_hint = QLabel("按阶段完成输入、观测和求解")
+        self.workflow_tabs_stage_hint.setObjectName("fastCalibContextHint")
+        self.workflow_tabs_stage_hint.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.workflow_tabs_stage_hint.setMinimumWidth(0)
+        self.workflow_tabs_stage_hint.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.workflow_tabs_stage_hint.setWordWrap(True)
+        layout.addWidget(self.workflow_tabs_stage_hint, 1, 4)
+        parent_layout.addWidget(panel)
+
     def _build_workspace(self, parent_layout):
         self.workflow_tabs = QTabWidget(self)
         self.workflow_tabs.setObjectName("workflowTabs")
         self.workflow_tabs.setDocumentMode(False)
         self.workflow_tabs.setMinimumSize(0, 0)
+        self.workflow_tabs.currentChanged.connect(self._workflow_stage_changed)
         parent_layout.addWidget(self.workflow_tabs, 1)
 
         prepare, prepare_layout = self._workflow_stage("01  输入准备")
@@ -211,6 +287,20 @@ class Cam1At128pCalibPage(QWidget):
         # is purely a layout change and must never start or stop hardware.
         self.workflow_tabs.setCurrentIndex(0)
         QTimer.singleShot(0, self._adapt_live_layout)
+
+    def _workflow_stage_changed(self, index):
+        """Reflect the visible workflow stage without starting hardware."""
+        names = ("输入准备", "观测与采集", "ROI 与求解")
+        index = max(0, min(int(index), len(names) - 1))
+        if not hasattr(self, "context_values"):
+            return
+        self.context_values["progress"].setText(f"{index + 1}/3 · {names[index]}")
+        self.context_details["progress"].setText(
+            ("选择设备后开始采集" if index == 0 else
+             "保持同一设备序列号完成配对采集" if index == 1 else
+             "检查 ROI、残差与留出验证后求解"))
+        self.context_values["progress"].setToolTip(self.context_values["progress"].text())
+        self.workflow_stage_progress.setValue(index + 1)
 
     def _workflow_stage(self, title, scrollable=True):
         content = QWidget()
@@ -553,7 +643,10 @@ class Cam1At128pCalibPage(QWidget):
                 ("scenes", "采集组数", "0"),
                 ("result", "最近结果", "无"),
                 ("adapter", "适配器", "待检查"),
-                ("topic", "点云话题", "/at128p/lidar_points"))):
+                ("topic", "点云话题", "/at128p/lidar_points"),
+                ("transform", "TF 方向", "待求解"),
+                ("residual", "残差 RMS", "—"),
+                ("validation", "留出验证", "0/0"))):
             cell, value = self._metric_cell(label, initial)
             self.metric_values[key] = value
             status_layout.addWidget(cell, index // 2, index % 2)
@@ -723,6 +816,7 @@ class Cam1At128pCalibPage(QWidget):
             if self.camera is None:
                 self.camera_preview.setText("等待相机画面" if serial else "选择设备后连接相机")
         self._update_buttons()
+        self._refresh_context_summary()
 
     def _browse_path(self, edit, kind):
         current = edit.text().strip() or str(Path.home())
@@ -856,6 +950,7 @@ class Cam1At128pCalibPage(QWidget):
             self._emit_status(f"FAST-Calib 相机连接失败：{exc}",
                               "error", LogLevel.ERROR)
         self.update_camera_controls()
+        self._refresh_context_summary()
         self.active_changed.emit(self.has_running_processes())
 
     def disconnect_camera(self):
@@ -889,6 +984,7 @@ class Cam1At128pCalibPage(QWidget):
         self.last_camera_gain_requested = None
         self.camera_gain_actual.setText("实际增益：未连接")
         self.update_camera_controls()
+        self._refresh_context_summary()
         self.active_changed.emit(self.has_running_processes())
 
     def update_camera_controls(self):
@@ -1152,6 +1248,116 @@ class Cam1At128pCalibPage(QWidget):
         self._set_metric_value(
             "result", latest.parent.parent.name if latest else "无")
         self.open_result_button.setEnabled(latest is not None)
+        self._refresh_context_summary(scenes, latest)
+
+    def _refresh_context_summary(self, scenes=None, latest=None):
+        """Refresh operator-facing context and result quality indicators.
+
+        The summary is intentionally conservative: a missing file is never
+        presented as an online/valid device.  This method is also kept free of
+        device calls so it can be exercised in the offscreen GUI tests.
+        """
+        if not hasattr(self, "context_values"):
+            return
+        serial = self.selected_camera_serial()
+        self.context_values["camera"].setText(serial or "未选择")
+        self.context_values["camera"].setToolTip(serial or "未选择相机")
+        self.context_details["camera"].setText(
+            f"{self.camera_selected.get('model', 'MVS')} · 已连接" if self.camera_selected
+            else ("等待连接" if serial else "请从设备列表选择真实序列号"))
+
+        if scenes is None:
+            session = Path(self.session.text().strip()).expanduser()
+            scenes = sorted(session.glob("scene_*")) if session.is_dir() else []
+        scene_count = len(scenes)
+        current_scene = scenes[-1].name if scenes else "未开始"
+        self.context_values["scene"].setText(current_scene)
+        self.context_values["scene"].setToolTip(current_scene)
+        self.context_details["scene"].setText(
+            f"{scene_count} 组已采集 · 会话目录" if scene_count else "会话中暂无 scene_*")
+
+        target_frame = "hesai_lidar"
+        if self.lidar_view is not None:
+            target_frame = getattr(self.lidar_view, "frame_id", None) or target_frame
+        self.context_values["frame"].setText("LiDAR → Camera")
+        self.context_values["frame"].setToolTip("T_camera_from_lidar · p_camera = R @ p_lidar + t")
+        self.context_details["frame"].setText(f"{target_frame} → camera optical")
+
+        index = self.workflow_tabs.currentIndex() if hasattr(self, "workflow_tabs") else 0
+        self._workflow_stage_changed(index)
+
+        quality, detail, state = self._quality_summary(serial, scene_count, latest)
+        self.context_quality.setText(quality)
+        self.context_quality.setToolTip(detail)
+        self.context_details["quality"].setText(detail)
+        self._set_label_state(self.context_quality, state)
+
+        if self._refresh_result_metrics(latest) is False:
+            self.context_quality.setText("结果异常")
+            self.context_quality.setToolTip("外参结果格式异常，请检查结果文件或重新求解")
+            self.context_details["quality"].setText("外参结果格式异常，请检查结果文件或重新求解")
+            self._set_label_state(self.context_quality, "error")
+
+    def _quality_summary(self, serial, scene_count, latest=None):
+        if not serial:
+            return "待选择设备", "选择真实相机序列号后才能采集", "warning"
+        intrinsic = self.intrinsics.text().strip()
+        if not intrinsic:
+            return "待配置内参", "请选择与相机序列号匹配的内参 JSON", "warning"
+        intrinsic_serial = self._intrinsics_serial(self.intrinsics_path())
+        if intrinsic_serial and intrinsic_serial != serial:
+            return "内参不匹配", f"内参属于 {intrinsic_serial}，当前相机为 {serial}", "error"
+        if scene_count < 3:
+            return "待采集", f"已采集 {scene_count} 组，至少需要 3 组", "warning"
+        if latest and latest.is_file():
+            return "已求解", f"{scene_count} 组场景 · 最近外参结果可复核", "good"
+        return "可检查", f"{scene_count} 组场景 · 可进入输入检查", "good"
+
+    def _refresh_result_metrics(self, latest):
+        if not hasattr(self, "metric_values"):
+            return
+        if not latest or not latest.is_file():
+            self._set_metric_value("transform", "待求解")
+            self._set_metric_value("residual", "—")
+            self._set_metric_value("validation", "0/0")
+            return
+        try:
+            data = json.loads(latest.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("Extrinsics result must be a JSON object")
+            metrics = data.get("per_scene_metrics", [])
+            held_out = data.get("held_out") or []
+            successful = data.get("successful_extraction") or []
+            if not all(isinstance(value, list) for value in (metrics, held_out, successful)):
+                raise ValueError("Result metrics and scene IDs must be lists")
+            rms = []
+            for item in metrics:
+                if not isinstance(item, dict):
+                    raise ValueError("Scene metrics must be objects")
+                value = item.get("rms_mm")
+                if value is None:
+                    continue
+                if isinstance(value, bool):
+                    raise ValueError("Residual must be numeric")
+                value = float(value)
+                if not math.isfinite(value) or value < 0:
+                    raise ValueError("Residual must be finite and nonnegative")
+                rms.append(value)
+            if any(not isinstance(value, (str, int)) or isinstance(value, bool)
+                   for value in held_out + successful):
+                raise ValueError("Scene IDs must be strings or integers")
+            source = data.get("source_frame") or "at128p_lidar"
+            if not isinstance(source, str):
+                raise ValueError("Source frame must be a string")
+        except (OSError, ValueError, TypeError, OverflowError):
+            self._set_metric_value("transform", "结果异常")
+            self._set_metric_value("residual", "—")
+            self._set_metric_value("validation", "—")
+            return False
+        self._set_metric_value("transform", f"T_camera←{source}")
+        self._set_metric_value("residual", f"{sum(rms) / len(rms):.2f} mm" if rms else "—")
+        self._set_metric_value("validation", f"{len(set(held_out) & set(successful))}/{len(held_out)}")
+        return True
 
     def _set_metric_value(self, key, text):
         label = self.metric_values[key]

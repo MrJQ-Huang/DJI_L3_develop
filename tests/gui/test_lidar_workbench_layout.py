@@ -10,7 +10,7 @@ from PyQt5.QtWidgets import QApplication, QLabel, QScrollArea, QWidget
 
 from calibration_system.core.theme import apply_theme
 from calibration_system.lidar.page import LidarPage
-from calibration_system.ui.shared_logging import SharedLogBus
+from calibration_system.ui.shared_logging import LogLevel, LogSource, SharedLogBus
 
 
 class LidarWorkbenchLayoutTest(unittest.TestCase):
@@ -128,6 +128,28 @@ class LidarWorkbenchLayoutTest(unittest.TestCase):
         self.assertEqual(self.page.state.property("state"), "stale")
         self.assertEqual(self.page.state.property("tone"), "stale")
         self.assertEqual(self.page.info_values["stale"].property("state"), "warning")
+
+    def test_controller_status_transitions_reach_shared_lidar_source_once(self):
+        """Page state and the shared log must use the same LIDAR source."""
+        self.bus.clear()
+        message = "正在启动 AT128 采集，等待点云…"
+        self.page._on_controller_status(message)
+        self.page._on_controller_status(message)  # controller repeats per frame
+        records = self.bus.snapshot(source=LogSource.LIDAR)
+        self.assertEqual([record.message for record in records], [message])
+
+        error = "激光雷达采集已退出（代码 -1），请查看下方日志"
+        self.page._on_controller_status(error)
+        records = self.bus.snapshot(source=LogSource.LIDAR)
+        self.assertEqual([record.message for record in records], [message, error])
+
+    def test_startup_self_check_is_visible_under_lidar_source(self):
+        records = self.bus.snapshot(source=LogSource.LIDAR)
+        self.assertTrue(any("LiDAR 启动自检" in record.message for record in records))
+        self.assertTrue(any("当前未启动" in record.message for record in records))
+        # Startup has not been attempted; the missing-file warning (if any)
+        # is separate from the neutral "当前未启动" state line.
+        self.assertEqual(records[-1].level, LogLevel.INFO)
 
     def test_received_empty_frame_is_online_not_missing_or_interrupted(self):
         self.settle(1100, 560)

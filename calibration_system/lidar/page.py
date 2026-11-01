@@ -25,7 +25,7 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from .controller import DRIVER_ROOT, LidarController
+from .controller import BRIDGE_BINARY, DRIVER_ROOT, START_SCRIPT, LidarController
 from .rosbag_controller import RosbagController
 from .view import PointCloudView
 from .presentation import lidar_status_presentation
@@ -34,7 +34,7 @@ from calibration_system.ui.components import (
     SectionHeader,
     SharedLogProxy,
 )
-from calibration_system.ui.shared_logging import LogSource
+from calibration_system.ui.shared_logging import LogLevel, LogSource
 
 
 _FRAME_ID = "hesai_lidar"
@@ -58,6 +58,10 @@ class LidarPage(QWidget):
         self._active = False
         self._playback_active = False
         self._last_frame = {}
+        # The controller emits its human-readable state on every received
+        # frame.  Keep the last forwarded status so the shared LIDAR stream
+        # contains transitions, not one identical line per frame.
+        self._last_logged_controller_status = None
         self._compact_layout = None
         self._inspector_override = None
 
@@ -435,6 +439,36 @@ class LidarPage(QWidget):
         self._apply_responsive_layout()
         self._apply_network_layout()
         self._apply_rosbag_layout()
+        self._log_startup_check()
+
+    def _append_lidar_log(self, text, level=LogLevel.INFO):
+        """Write a LiDAR record in both shared and standalone page modes."""
+        text = str(text or "").strip()
+        if not text:
+            return
+        if hasattr(self.log, "bus"):
+            self.log.bus.append(text, LogSource.LIDAR, level)
+        else:
+            self.log.appendPlainText(text)
+
+    def _log_startup_check(self):
+        """Report driver readiness without probing or changing the network."""
+        checks = (
+            ("AT128 启动脚本", START_SCRIPT),
+            ("AT128 bridge", BRIDGE_BINARY),
+            ("角度校正文件", Path(self.correction.text().strip()).expanduser()),
+        )
+        missing = [name for name, path in checks if not path.is_file()]
+        if missing:
+            self._append_lidar_log(
+                "LiDAR 启动自检：驱动未就绪，缺少 " + "、".join(missing),
+                LogLevel.WARNING,
+            )
+        else:
+            self._append_lidar_log("LiDAR 启动自检：驱动文件和角度校正文件已就绪")
+        self._append_lidar_log(
+            "LiDAR 当前未启动；未执行网口探测，点击‘启动采集’后检查设备和 UDP 链路"
+        )
 
     def _apply_network_layout(self):
         """Keep device fields readable inside the narrow inspector."""
@@ -879,10 +913,22 @@ class LidarPage(QWidget):
             self.stats.setText("等待点云数据")
 
     def _on_controller_status(self, text):
+        text = str(text)
         state, _summary = lidar_status_presentation(text)
         data_state = {"stale": "stale / 无实时数据", "online": "实时",
                       "offline": "未启动", "waiting": "等待数据", "error": "不可用"}[state]
         self._set_link_state(state, text, data_state)
+        if text != self._last_logged_controller_status:
+            self._last_logged_controller_status = text
+            # Controller diagnostics are already emitted through ``log``;
+            # forwarding status transitions here makes the shared filter's
+            # LIDAR source complete in both the main workbench and standalone
+            # page, while the dedup guard avoids a line for every frame.
+            level = {
+                "error": LogLevel.ERROR,
+                "stale": LogLevel.WARNING,
+            }.get(state, LogLevel.INFO)
+            self._append_lidar_log(text, level)
 
     def show_frame(self, frame):
         if self._playback_active:

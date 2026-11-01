@@ -252,7 +252,14 @@ class SharedLogPanel(QFrame):
             Qt.RightArrow if self._collapsed else Qt.DownArrow)
         self.toggle_button.setToolTip(
             "展开运行日志" if self._collapsed else "收起运行日志")
-        self.setFixedHeight(46 if self._collapsed else 156)
+        # Use font metrics instead of a single physical-pixel height.  Qt
+        # reports logical metrics at 100–200% DPI, so the header and a few log
+        # lines remain visible on high-DPI workstations without changing the
+        # compact 46/156 px appearance at normal scale.
+        header_height = max(46, self.toggle_button.sizeHint().height() + 14)
+        line_height = max(14, self.view.fontMetrics().lineSpacing())
+        expanded_height = max(156, header_height + line_height * 6 + 16)
+        self.setFixedHeight(header_height if self._collapsed else expanded_height)
         self.filter_controls.setVisible(not self._collapsed)
         self._adapt_filter_layout()
 
