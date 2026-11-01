@@ -67,7 +67,12 @@ class LabBrandThemeTest(unittest.TestCase):
         rendered = button.grab().toImage()
         pixels = {rendered.pixelColor(x, y).name()
                   for y in range(rendered.height()) for x in range(rendered.width())}
-        self.assertIn(COLORS["accent"].lower(), pixels)
+        # Font antialiasing need not contain an exact solid text-color pixel.
+        accent = QColor(COLORS["accent"])
+        self.assertTrue(any(max(abs(QColor(pixel).red() - accent.red()),
+                                abs(QColor(pixel).green() - accent.green()),
+                                abs(QColor(pixel).blue() - accent.blue())) <= 24
+                            for pixel in pixels))
         self.assertIn(COLORS["lab_cyan"].lower(), pixels)
         button.close()
         label.deleteLater()
