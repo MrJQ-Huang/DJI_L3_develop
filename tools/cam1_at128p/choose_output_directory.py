@@ -25,6 +25,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from calibration_system.core.theme import apply_theme
+from calibration_system.ui.icons import lab_brand_icon
 
 
 def mounted_volumes():
@@ -52,6 +53,7 @@ class DirectoryDialog(QDialog):
         self.selected = None
         self.volumes = mounted_volumes()
         self.setWindowTitle(title)
+        self.setWindowIcon(lab_brand_icon())
         available = QApplication.primaryScreen().availableGeometry()
         self.resize(min(820, available.width()), min(300, available.height()))
         self.setMinimumSize(420, 240)
@@ -152,6 +154,7 @@ def main():
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
     app = QApplication(sys.argv[:1])
     apply_theme(app)
+    app.setWindowIcon(lab_brand_icon())
     dialog = DirectoryDialog(args.initial, args.title)
     if dialog.exec_() != QDialog.Accepted or dialog.selected is None:
         return 1

@@ -18,6 +18,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from calibration_system.core.theme import apply_theme
+from calibration_system.ui.icons import lab_brand_icon
 from tools.cam1_at128p.camera_identity import validate_session_identity
 
 # Keep startup independent of ROS; the runner loads ROS only in its subprocess.
@@ -29,6 +30,7 @@ class FastCalibWindow(QMainWindow):
     def __init__(self, session, intrinsics=None, serial=None):
         super().__init__()
         self.setWindowTitle("相机–AT128P FAST-Calib 外参求解")
+        self.setWindowIcon(lab_brand_icon())
         available = QApplication.primaryScreen().availableGeometry()
         self.resize(min(980, available.width()), min(680, available.height()))
         self.setMinimumSize(560, 420)
@@ -311,6 +313,7 @@ def main():
     QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
     app = QApplication(sys.argv[:1])
     apply_theme(app)
+    app.setWindowIcon(lab_brand_icon())
     window = FastCalibWindow(args.session.expanduser().resolve(), args.intrinsics, args.serial)
     window.show()
     return app.exec_()

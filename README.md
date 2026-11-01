@@ -80,6 +80,7 @@ MVS 是闭源 SDK，二进制不进入 Git；可链接系统安装，或将获�
 ./scripts/install_desktop_launcher.sh
 ```
 
+启动器使用 `assets/icons/311-lab-badge.png` 作为软件 Logo；原有 `air-ground-perception-car.png` 保留在同一目录，未删除。
 之后可直接双击桌面的“空地感知联合调试系统”。GUI 会自动检测 `10.13.1.113`：ARS548 在线时启动 Nebula 和角反节点，不在线时跳过雷达驱动，相机功能仍可使用。毫米波页的按钮可手动重试或停止整套雷达进程；激光雷达页单独控制 AT128 采集进程。
 
 总览的六个相机槽位显示已启动采集的实时缩略图，复用相机工作台或 FAST-Calib 页的采集流。

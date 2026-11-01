@@ -24,7 +24,7 @@ write_launcher() {
     'Comment=双相机、ARS548与激光雷达联合调试' \
     "Exec=$project_root/scripts/launch_gui.sh" \
     "Path=$project_root" \
-    "Icon=$project_root/assets/icons/air-ground-perception-car.png" \
+    "Icon=$project_root/assets/icons/311-lab-badge.png" \
     'Terminal=false' \
     'Categories=Development;Engineering;' \
     'StartupNotify=true' > "$target"
