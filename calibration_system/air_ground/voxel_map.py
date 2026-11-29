@@ -1,6 +1,7 @@
 """Sparse static map with per-source occupancy and transient foreground suppression."""
 
 from dataclasses import dataclass
+import math
 import numpy as np
 from scipy.spatial import cKDTree
 
@@ -63,16 +64,70 @@ class DynamicAwareVoxelMap:
             values = np.column_stack((values, np.zeros(len(values), np.float32)))
         self.foreground[source] = values.astype(np.float32, copy=False)
 
-    def ingest(self, points, source, when, boxes=()):
-        valid = np.isfinite(points[:, :3]).all(axis=1)
-        foreground_mask = valid & ~static_mask(points, boxes)
-        self._foreground(points[foreground_mask], source)
-        xyz = points[valid & ~foreground_mask]
-        if boxes and len(self.keys):
-            centers = self._centers(self.keys)
-            affected = ~static_mask(centers, boxes)
+    def _clear_dynamic(self, boxes):
+        for box in boxes:
+            center = np.asarray(box[:3])
+            half = np.asarray(box[3:6]) / 2 + .20
+            sine, cosine = abs(math.sin(box[6])), abs(math.cos(box[6]))
+            extent = np.array((cosine * half[0] + sine * half[1], sine * half[0] + cosine * half[1], half[2]))
+            low = np.floor((center - extent) / self.resolution).astype(np.int64) + BIAS
+            high = np.floor((center + extent) / self.resolution).astype(np.int64) + BIAS
+            if np.any(high < 0) or np.any(low > MASK):
+                continue
+            low, high = np.maximum(low, 0), np.minimum(high, MASK)
+            start = self.keys.searchsorted(low[0] << 42)
+            end = self.keys.searchsorted((high[0] << 42) | ((1 << 42) - 1), side='right')
+            slab = self.keys[start:end]
+            y, z = (slab >> 21) & MASK, slab & MASK
+            inside = (low[1] <= y) & (y <= high[1]) & (low[2] <= z) & (z <= high[2])
+            # Protect the vehicle layer and test the oriented box only on its AABB.
+            candidates = start + np.flatnonzero(inside & ((self.bits[start:end] & 2 != 0) |
+                                                         (self.hits[start:end] != 0)))
+            if not len(candidates):
+                continue
+            affected = candidates[~static_mask(self._centers(self.keys[candidates]), (box,))]
             self.bits[affected] &= 1
             self.hits[affected] = 0
+
+    def _locate_or_insert(self, key):
+        if not len(self.keys):
+            self.keys = key
+            self.bits = np.zeros(len(key), dtype=np.uint8)
+            self.hits = np.zeros(len(key), dtype=np.uint8)
+            self.seen = np.zeros(len(key))
+            self.intensity = np.zeros(len(key), dtype=np.float32)
+            return np.arange(len(key))
+        locations = self.keys.searchsorted(key)
+        insert = (locations == len(self.keys)) | (self.keys[np.minimum(locations, len(self.keys) - 1)] != key)
+        count = np.count_nonzero(insert)
+        if not count:
+            return locations
+        locations += np.cumsum(insert) - insert
+        new = locations[insert]
+        retained = np.ones(len(self.keys) + count, dtype=bool)
+        retained[new] = False
+        # Existing keys are sorted already. Only the incoming keys need searching.
+        keys = np.empty(len(retained), dtype=self.keys.dtype)
+        keys[retained] = self.keys
+        keys[new] = key[insert]
+        self.keys = keys
+        for field in ('bits', 'hits', 'seen', 'intensity'):
+            previous = getattr(self, field)
+            expanded = np.zeros(len(retained), dtype=previous.dtype)
+            expanded[retained] = previous
+            setattr(self, field, expanded)
+        return locations
+
+    def ingest(self, points, source, when, boxes=()):
+        if source not in ('vehicle', 'uav'):
+            raise ValueError('Unknown map source')
+        valid = np.isfinite(points[:, :3]).all(axis=1)
+        stationary = static_mask(points, boxes) if boxes else valid
+        foreground_mask = valid & ~stationary
+        self._foreground(points[foreground_mask], source)
+        xyz = points[stationary]
+        if boxes and len(self.keys):
+            self._clear_dynamic(boxes)
         input_keys = self._keys(xyz)
         if source == 'uav' and self._vehicle_index is not None and len(input_keys):
             vehicle_keys, tree = self._vehicle_index
@@ -80,30 +135,30 @@ class DynamicAwareVoxelMap:
             match = np.isfinite(distance)
             input_keys[match] = vehicle_keys[index[match]]
         key, idx = np.unique(input_keys, return_index=True)
-        merged = np.union1d(self.keys, key)
-        old = np.searchsorted(merged, self.keys)
-        new = np.searchsorted(merged, key)
-        n = len(merged)
-        bits, hits = np.zeros(n, dtype=np.uint8), np.zeros(n, dtype=np.uint8)
-        seen, intensities = np.zeros(n), np.zeros(n, dtype=np.float32)
-        bits[old], hits[old], seen[old], intensities[old] = self.bits, self.hits, self.seen, self.intensity
+        new = self._locate_or_insert(key)
+        bits, hits, seen = self.bits, self.hits, self.seen
         if source == 'vehicle':
             bits[new] |= 1
-        elif source == 'uav':
-            count = new[(seen[new] < when - .025) | (hits[new] == 0)]
+        else:
+            elapsed = when - seen[new]
+            hits[new[(hits[new] < 3) & (elapsed > .8)]] = 0
+            count = new[(elapsed > .025) | (hits[new] == 0)]
             hits[count] = np.minimum(hits[count], 249) + 1
             bits[new[hits[new] >= 3]] |= 2
-        else:
-            raise ValueError('Unknown map source')
         seen[new] = when
         if xyz.shape[1] > 3:
-            intensities[new] = xyz[idx, 3]
-        keep = np.flatnonzero((bits != 0) | ((hits > 0) & (when - seen <= .8)))
-        if len(keep) > self.capacity:
-            priority = seen[keep] + (bits[keep] & 1 != 0) * 1e12
-            keep = np.sort(keep[np.argpartition(priority, -self.capacity)[-self.capacity:]])
-        self.keys, self.bits, self.hits, self.seen, self.intensity = (value[keep] for value in
-                                                                     (merged, bits, hits, seen, intensities))
+            self.intensity[new] = xyz[idx, 3]
+        transient = np.flatnonzero(bits == 0)
+        expired = transient[(hits[transient] == 0) | (when - seen[transient] > .8)]
+        if len(expired) or len(self.keys) > self.capacity:
+            keep = np.ones(len(self.keys), dtype=bool)
+            keep[expired] = False
+            if np.count_nonzero(keep) > self.capacity:
+                indices = np.flatnonzero(keep)
+                priority = seen[indices] + (bits[indices] & 1 != 0) * 1e12
+                keep = np.sort(indices[np.argpartition(priority, -self.capacity)[-self.capacity:]])
+            self.keys, self.bits, self.hits, self.seen, self.intensity = (
+                value[keep] for value in (self.keys, bits, hits, seen, self.intensity))
         if source == 'vehicle' and len(self.keys):
             vehicle_keys = self.keys[(self.bits & 1) != 0]
             self._vehicle_index = vehicle_keys, cKDTree(self._centers(vehicle_keys))

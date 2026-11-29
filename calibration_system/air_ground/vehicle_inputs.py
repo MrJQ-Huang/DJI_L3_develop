@@ -36,6 +36,18 @@ class VehicleSample:
     detections: tuple = ()
     available: tuple = ()
     diagnostic: str = ''
+    camera_size: tuple = ()
+    camera_serial: str | None = None
+    image_serial: str | None = None
+
+    @property
+    def projection_size(self):
+        if self.optical_from_lidar is None or not self.k:
+            return ()
+        if self.camera_size:
+            return tuple(self.camera_size)
+        # Earlier recordings stored the calibrated image but no separate dimensions.
+        return self.image.shape[1::-1] if self.image is not None else ()
 
 
 def class_name(value):
@@ -193,8 +205,15 @@ class VehicleObservationCollector:
         except (CloudHistoryError, ValueError) as error:
             messages.append(str(error))
         vision, detection_rows = [], ()
-        image = image_stamp = None
+        image = image_stamp = image_serial = None
         transform, k, coeff = None, (), ()
+        size, serial = (), None
+        if session is not None and not session.measurement_errors(self.camera, 'AT128'):
+            record = session.cameras[self.camera]
+            transform = session.transform(self.camera, 'AT128')
+            transform.setflags(write=False)
+            k, coeff = tuple(record.K.ravel()), tuple(record.D.ravel())
+            size, serial = (record.width, record.height), record.serial
         if self.exchange is None and (self.runtime / 'requests').is_dir():
             self.exchange = LatestFrameExchange(self.runtime)
         for camera in CAMERAS if self.exchange else ():
@@ -213,20 +232,13 @@ class VehicleObservationCollector:
                         _, image = packet
                         image.setflags(write=False)
                         image_stamp = request['received_monotonic']
+                        image_serial = request['serial']
                         detection_rows = tuple((tuple(d['bbox_xyxy']), d.get('class_name', d.get('label', '')),
                                                 d.get('distance_m'), d.get('confidence', d.get('score')))
                                                for d in (result or {}).get('detections', ()))
-                    if session is not None and not session.measurement_errors(camera, 'AT128'):
-                        record = session.cameras[camera]
-                        if (request.get('serial', record.serial) == record.serial
-                                and (request['width'], request['height']) == (record.width, record.height)):
-                            transform = session.transform(camera, 'AT128')
-                            transform.setflags(write=False)
-                            k = tuple(record.K.ravel())
-                            coeff = tuple(record.D.ravel())
             except (OSError, ValueError, KeyError, TypeError):
                 continue
         lidar, extras = self.lidar_detections(now)
         return VehicleSample(stamp, points, secondary, vehicle_merge(vision, lidar), self.camera,
                              image, image_stamp, transform, k, coeff, detection_rows,
-                             tuple(available + extras), ' · '.join(messages))
+                             tuple(available + extras), ' · '.join(messages), size, serial, image_serial)

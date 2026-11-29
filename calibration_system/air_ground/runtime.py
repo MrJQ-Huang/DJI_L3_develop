@@ -75,17 +75,20 @@ class FusionRuntime:
             recorder.packet(*args)
 
     def _reset_uav(self):
-        self.voxels.clear_uav()
-        self.fuser.invalidate_uav()
-        self._trail.clear()
-        self._world_from_ground = self._world_from_uav_optical = None
         self._last_uav_stamp = None
-        self._last_uav = ()
         self.registration.submap.frames.clear()
         self.registration.submap.canonical_from_odom = None
         self.registration.submap.reset_id = self.registration.submap.last_stamp = None
         self.registration.latest_pose = self.registration.last_valid = None
-        self.registration.reseed()
+        self._reseed_alignment()
+
+    def _reseed_alignment(self, initial=None, *, force=False):
+        self.registration.reseed(initial, force=force)
+        self.voxels.clear_uav()
+        self.fuser.invalidate_uav()
+        self._trail.clear()
+        self._world_from_ground = self._world_from_uav_optical = None
+        self._last_uav = ()
 
     def _handle(self, command, value):
         if command == 'connect':
@@ -111,16 +114,18 @@ class FusionRuntime:
             self.registration.submap.stationary = bool(value)
             self._reset_uav()
         elif command == 'auto':
-            self.registration.reseed()
-            self.voxels.clear_uav()
+            self._reseed_alignment()
         elif command == 'coarse':
-            self.registration.reseed(yaw_transform(x=1.))
-            self.voxels.clear_uav()
+            self._reseed_alignment(yaw_transform(x=1.), force=bool(value))
         elif command == 'adjust':
-            accepted = self.registration.alignment
-            initial = yaw_transform(*value) @ (accepted.matrix if accepted else np.eye(4))
-            self.registration.reseed(initial)
-            self.voxels.clear_uav()
+            delta, force = value
+            alignment = self.registration.alignment
+            base = alignment.matrix if alignment else self.registration.manual
+            current_force = alignment.mode == 'forced' if alignment else self.registration.force_manual
+            if base is not None and not any(delta) and force == current_force:
+                return
+            initial = yaw_transform(*delta) @ (base if base is not None else np.eye(4))
+            self._reseed_alignment(initial, force=force)
         elif command == 'clear':
             self.voxels.clear_uav()
         elif command == 'ceiling':
@@ -205,7 +210,8 @@ class FusionRuntime:
         arrays = {name: getattr(vehicle, name) for name in ('points', 'secondary', 'image', 'optical_from_lidar')
                   if getattr(vehicle, name) is not None}
         fields = {name: getattr(vehicle, name) for name in ('stamp', 'camera', 'image_stamp', 'k',
-                                                           'distortion', 'detections', 'available', 'diagnostic')}
+                                                           'distortion', 'detections', 'available', 'diagnostic',
+                                                           'camera_size', 'camera_serial', 'image_serial')}
         fields['observations'] = [asdict(value) for value in vehicle.observations]
         self.recorder.vehicle(arrays, {'sample_time': now, 'vehicle': fields}, now)
 
@@ -276,12 +282,12 @@ class FusionRuntime:
             previous = self.voxels.snapshot(self._ceiling)
             self._shown_ceiling = self._ceiling
         overlays = []
-        if (reference.ready and vehicle.image is not None and vehicle.optical_from_lidar is not None
-                and vehicle.k and vehicle.image_stamp is not None and now - vehicle.image_stamp < .5):
+        size = vehicle.projection_size
+        if reference.ready and size:
             optical = vehicle.optical_from_lidar @ inverse(reference.world_from_lidar)
             for target in targets:
                 projection = project_blindspot_to_camera(target, optical, vehicle.k,
-                                                          vehicle.distortion, vehicle.image.shape[1::-1])
+                                                          vehicle.distortion, size)
                 if projection is not None:
                     overlays.append((target.identity, target.role, target.distance_m, projection))
         if getattr(self, '_uav_projection_key', None) != (uav.state, id(uav.cloud), id(uav.rgb), id(uav.camera)):

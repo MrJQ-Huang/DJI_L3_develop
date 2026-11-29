@@ -1,7 +1,7 @@
 """Gravity-constrained room registration and bounded odometry correction."""
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 
 import numpy as np
@@ -89,6 +89,8 @@ class VehicleStaticReference:
     def __init__(self, frames=10):
         self.frames = frames
         self.pending = []
+        self._pending_primary = []
+        self._ray_ranges = None
         self.world_from_lidar = None
         self.points = None
         self.target = None
@@ -98,17 +100,21 @@ class VehicleStaticReference:
     def add(self, points, boxes=(), secondary=None):
         if self.ready:
             return True
-        frame = points[static_mask(points, boxes)]
+        primary = points[static_mask(points, boxes)]
+        frame = primary
         if secondary is not None:
             frame = np.concatenate((frame, secondary[static_mask(secondary, boxes)]), axis=0)
         if len(frame):
             self.pending.append(downsample(frame, .075, 36_000))
+            self._pending_primary.append(self.pending[-1] if secondary is None
+                                         else downsample(primary, .075, 36_000))
         if len(self.pending) < self.frames:
             return False
         try:
             self.world_from_lidar = floor_transform(np.concatenate(self.pending))
         except ValueError:
             self.pending.pop(0)
+            self._pending_primary.pop(0)
             return False
         rotated = [transform_points(self.world_from_lidar, cloud) for cloud in self.pending]
         frames = [downsample(points, .10) for points in rotated]
@@ -122,14 +128,38 @@ class VehicleStaticReference:
         if len(self.target) < 30:
             self.points = self.target = None
             self.pending.pop(0)
+            self._pending_primary.pop(0)
             return False
         self.tree = cKDTree(self.target)
         neighbors = self.tree.query(self.target, k=min(12, len(self.target)), workers=2)[1]
         support = self.target[neighbors]
         support -= support.mean(axis=1, keepdims=True)
         self.normals = np.linalg.eigh(np.swapaxes(support, 1, 2) @ support)[1][:, :, 0]
+        rays = transform_points(self.world_from_lidar, np.concatenate(self._pending_primary))
+        azimuth, elevation, distance = self._ray_bins(rays)
+        ranges = np.zeros((180, 90))
+        np.maximum.at(ranges, (azimuth, elevation), distance)
+        self._ray_ranges = ndimage.maximum_filter(ranges, size=3, mode=('wrap', 'nearest'))
         self.pending.clear()
+        self._pending_primary.clear()
         return True
+
+    def _ray_bins(self, points):
+        rays = points[:, :3] - self.world_from_lidar[:3, 3]
+        planar = np.hypot(rays[:, 0], rays[:, 1])
+        azimuth = ((np.degrees(np.arctan2(rays[:, 1], rays[:, 0])) + 180.) / 2).astype(int) % 180
+        elevation = np.clip(((np.degrees(np.arctan2(rays[:, 2], planar)) + 90.) / 2).astype(int), 0, 89)
+        return azimuth, elevation, np.hypot(planar, rays[:, 2])
+
+    def potentially_visible(self, points):
+        visible = (points[:, 0] >= -.15) & (abs(points[:, 1]) <= 1.82 * points[:, 0] + .4)
+        if self._ray_ranges is not None:
+            azimuth, elevation, distance = self._ray_bins(points)
+            limit = self._ray_ranges[azimuth, elevation]
+            # Farthest neighboring return is conservative at obstacle boundaries.
+            # An empty ray conveys no occlusion evidence and still counts.
+            visible &= (limit == 0) | (distance <= limit + np.maximum(.30, .035 * limit))
+        return visible
 
     @property
     def ready(self):
@@ -197,10 +227,15 @@ class Alignment:
     residual_m: float
     inlier_ratio: float
     minimum_eigenvalue: float
+    mode: str = 'auto'
 
     @property
     def valid(self):
         return self.inlier_ratio >= .45 and self.minimum_eigenvalue >= 1e-5 and self.residual_m < .12
+
+    @property
+    def valid_with_manual_seed(self):
+        return self.inlier_ratio >= .28 and self.minimum_eigenvalue >= 1e-7 and self.residual_m < .15
 
 
 def refine_point_to_plane(ref, source, initial, iterations=18):
@@ -230,7 +265,7 @@ def refine_point_to_plane(ref, source, initial, iterations=18):
     points = transform_points(matrix, source)
     distance, index = ref.tree.query(points, distance_upper_bound=.12)
     non_floor = points[:, 2] > .18
-    visible = non_floor & (points[:, 0] >= -.15) & (abs(points[:, 1]) <= 1.82 * points[:, 0] + .4)
+    visible = non_floor & ref.potentially_visible(points)
     match = non_floor & (distance < .12)
     assess = visible | match
     if np.count_nonzero(match) < 25:
@@ -319,10 +354,11 @@ class GravityConstrainedBBS3D:
                 break
         return selected
 
-    def align(self, reference, source, initial=None):
+    def align(self, reference, source, initial=None, *, guided=False):
         seeds = self.hypotheses(reference, source) if initial is None else [initial]
         candidates = [refine_point_to_plane(reference, source, transform) for transform in seeds]
-        candidates = [candidate for candidate in candidates if candidate.valid]
+        candidates = [candidate for candidate in candidates
+                      if (candidate.valid_with_manual_seed if guided else candidate.valid)]
         if not candidates:
             return None
         winner = min(candidates, key=lambda value: value.residual_m + .065 * (1 - value.inlier_ratio))
@@ -333,7 +369,7 @@ class GravityConstrainedBBS3D:
             if (different and value.inlier_ratio >= winner.inlier_ratio - .04
                     and value.residual_m < winner.residual_m + .008):
                 return None
-        return winner
+        return replace(winner, mode='guided') if guided else winner
 
 
 def smooth_se3(previous, updated, amount=.35):
@@ -368,13 +404,15 @@ class RegistrationEngine:
         self.last_start = -math.inf
         self.last_search_pose = None
         self.manual = None
+        self.force_manual = False
         self.generation = 0
         self.future = None
 
-    def reseed(self, initial=None):
+    def reseed(self, initial=None, *, force=False):
         self.generation += 1
         self.alignment = None
         self.manual = initial
+        self.force_manual = initial is not None and force
         self.last_start = -math.inf
         self.state = 'RELOCALIZING' if self.reference.ready else 'WAITING'
 
@@ -400,25 +438,32 @@ class RegistrationEngine:
 
     def tick(self, now):
         if self.last_valid is not None and now - self.last_valid > .65 and self.state != 'DEGRADED':
-            self.reseed()
+            self.reseed(self.manual, force=self.force_manual)
             self.state = 'DEGRADED'
         if self.future is not None and self.future[1].done():
             generation, job = self.future
             self.future = None
-            result = job.result()
             if generation == self.generation:
+                result = job.result()
+                self.manual = None
                 if result is None:
                     self.reseed()
                     self.last_start = now
                     self.state = 'RELOCALIZING'
                 else:
                     if self.alignment is not None:
-                        result = Alignment(smooth_se3(self.alignment.matrix, result.matrix),
-                                           result.residual_m, result.inlier_ratio, result.minimum_eigenvalue)
+                        result = replace(result, matrix=smooth_se3(self.alignment.matrix, result.matrix))
                     self.alignment = result
                     self.state = 'LOCKED'
         if (not self.reference.ready or self.latest_pose is None or self.last_valid is None
-                or now - self.last_valid > .65 or self.future is not None):
+                or now - self.last_valid > .65):
+            return
+        if self.force_manual:
+            self.alignment = Alignment(self.manual, math.inf, 0., 0., 'forced')
+            self.manual, self.force_manual = None, False
+            self.state = 'LOCKED'
+            return
+        if self.future is not None or (self.alignment is not None and self.alignment.mode == 'forced'):
             return
         interval = now - self.last_start
         moved = self.last_search_pose is None or (
@@ -430,13 +475,15 @@ class RegistrationEngine:
         if len(self.submap.frames) < 3 and self.manual is None:
             return
         initial = self.alignment.matrix if self.alignment else self.manual
-        self.manual = None
+        guided = self.manual is not None or (self.alignment is not None and self.alignment.mode == 'guided')
         self.last_search_pose = self.latest_pose
         self.last_start = now
         if self.alignment is None:
             self.state = 'SEARCHING'
         source = self.submap.points()
-        self.future = (self.generation, self.executor.submit(self.matcher.align, self.reference, source, initial))
+        options = {'guided': True} if guided else {}
+        self.future = (self.generation, self.executor.submit(self.matcher.align, self.reference, source, initial,
+                                                            **options))
 
     def world_from_ground(self):
         if self.state == 'LOCKED' and self.latest_pose is not None:

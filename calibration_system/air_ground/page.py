@@ -103,6 +103,7 @@ class AirGroundPage(QWidget):
         self.saved_snapshot = None
         self._recording = False
         self._closed = False
+        self._drawer_before_demo = True
         self._record_root = ROOT / 'data/air_ground/recordings'
         self._setup()
         self.timer = QTimer(self)
@@ -123,7 +124,7 @@ class AirGroundPage(QWidget):
             header.addWidget(chip)
         self.presentation = QPushButton('演示视图')
         self.presentation.setCheckable(True)
-        self.presentation.toggled.connect(self.layout_requested)
+        self.presentation.toggled.connect(self._presentation_changed)
         header.addStretch(1)
         header.addWidget(self.presentation)
         layout.addLayout(header)
@@ -182,16 +183,24 @@ class AirGroundPage(QWidget):
         toggle.addWidget(self.status, 1)
         self.drawer_button = QPushButton('设备、配准与目标')
         self.drawer_button.setCheckable(True)
+        self.drawer_button.setChecked(True)
         toggle.addWidget(self.drawer_button)
         layout.addLayout(toggle)
         self.tabs = QTabWidget()
         self.tabs.setMaximumHeight(223)
-        self.tabs.setVisible(False)
+        self.tabs.setVisible(True)
         self.drawer_button.toggled.connect(self.tabs.setVisible)
         layout.addWidget(self.tabs)
         self._devices()
         self._registration()
         self._tracks()
+
+    def _presentation_changed(self, enabled):
+        if enabled:
+            self._drawer_before_demo = self.drawer_button.isChecked()
+        self.drawer_button.setChecked(False if enabled else self._drawer_before_demo)
+        self.drawer_button.setEnabled(not enabled)
+        self.layout_requested.emit(enabled)
 
     @staticmethod
     def _spin(low, high, step, value):
@@ -271,20 +280,26 @@ class AirGroundPage(QWidget):
     def _registration(self):
         box = self._tab('配准与回放')
         row = QHBoxLayout()
-        for label, command in (('自动全局配准','auto'), ('车前同向快锁','coarse'), ('重绘补盲地图','clear')):
+        for label, command in (('自动全局配准', 'auto'), ('重绘补盲地图', 'clear')):
             button = QPushButton(label)
             button.clicked.connect(lambda _checked, value=command: self.runtime.command(value))
             row.addWidget(button)
+        self.coarse_lock = QPushButton('车前同向快锁')
+        self.coarse_lock.clicked.connect(self._coarse_lock)
+        row.insertWidget(1, self.coarse_lock)
         box.addLayout(row)
         row = QHBoxLayout()
         self.adjust = tuple(self._spin(-20, 20, .1, 0) for _ in range(3)) + (self._spin(-180, 180, 1, 0),)
         for name, spin in zip(('Δx m', 'Δy m', 'Δz m', 'Δyaw °'), self.adjust):
             row.addWidget(QLabel(name))
             row.addWidget(spin)
-        apply = QPushButton('应用微调')
-        apply.clicked.connect(lambda: self.runtime.command('adjust', tuple(widget.value() for widget in self.adjust)))
-        row.addWidget(apply)
+        self.apply_adjustment = QPushButton('应用微调')
+        self.apply_adjustment.clicked.connect(self._apply_adjustment)
+        row.addWidget(self.apply_adjustment)
         box.addLayout(row)
+        self.force_lock = QCheckBox('强制锁定手动位姿')
+        self.force_lock.setToolTip('快锁或微调时固定用户给定的位姿，跳过几何准入和自动纠偏')
+        box.addWidget(self.force_lock)
         legacy = QCheckBox('旧协议静止台架测试')
         legacy.setToolTip('仅用于确实静止且无里程计的旧版机载数据；运动实验保持关闭')
         legacy.toggled.connect(lambda checked: self.runtime.command('stationary', checked))
@@ -300,6 +315,17 @@ class AirGroundPage(QWidget):
         row.addWidget(self.record_status, 1)
         box.addLayout(row)
         box.addStretch()
+
+    def _coarse_lock(self):
+        self.runtime.command('coarse', self.force_lock.isChecked())
+
+    def _apply_adjustment(self):
+        for spin in self.adjust:
+            spin.interpretText()
+        delta = tuple(spin.value() for spin in self.adjust)
+        self.runtime.command('adjust', (delta, self.force_lock.isChecked()))
+        for spin in self.adjust:
+            spin.setValue(0.)
 
     def _tracks(self):
         self.track_table = QTableWidget(0, 8)
@@ -381,7 +407,12 @@ class AirGroundPage(QWidget):
             chip.set_state(str(len(snapshot.targets) if name == 'total' else counts[name]))
         status = STATES.get(snapshot.registration_state, snapshot.registration_state)
         if snapshot.alignment is not None:
-            status += f' · 残差 {snapshot.alignment.residual_m*100:.1f} cm · 内点 {snapshot.alignment.inlier_ratio:.0%}'
+            if snapshot.alignment.mode == 'forced':
+                status = '手动位姿强制锁定 · 跳过几何校验'
+            else:
+                if snapshot.alignment.mode == 'guided':
+                    status = '手动引导锁定'
+                status += f' · 残差 {snapshot.alignment.residual_m*100:.1f} cm · 内点 {snapshot.alignment.inlier_ratio:.0%}'
         self.status.setText(' · '.join(filter(None, (status, snapshot.diagnostic, snapshot.uav.message))))
         self.device_state.setText(' · '.join(snapshot.vehicle.available) or '等待 AT128 完整帧')
         self.device_state.setToolTip(snapshot.vehicle.diagnostic)
@@ -422,18 +453,27 @@ class AirGroundPage(QWidget):
 
     def _show_cameras(self,snapshot):
         vehicle = snapshot.vehicle
-        raw = vehicle.image if vehicle.camera == self.camera_choice.currentText() else None
+        camera = self.camera_choice.currentText()
+        selected_camera = vehicle.camera == camera
+        raw = vehicle.image if selected_camera else None
+        serial = vehicle.image_serial if raw is not None else None
         if raw is None and self.raw_frame:
-            raw = self.raw_frame(self.camera_choice.currentText())
+            raw = self.raw_frame(camera)
+            if isinstance(raw, tuple):
+                raw, serial = raw
+        exchange_image = raw is not None and raw is vehicle.image and selected_camera
+        calibrated_image = (selected_camera and isinstance(raw, np.ndarray)
+                            and raw.shape[1::-1] == vehicle.projection_size
+                            and (serial is None or vehicle.camera_serial in (None, serial)))
         rectangles = [(bbox, f'{label} {distance:.1f} m' if distance is not None else label,
-                       '#4da3ff', False) for bbox,label,distance,_ in vehicle.detections if vehicle.image is raw]
+                       '#4da3ff', False) for bbox,label,distance,_ in vehicle.detections if exchange_image]
         projected = [(identity, *value, COLORS[role], f'# {identity} UAV 透视补盲 {distance:.1f} m'
                       if role == UAV_BLIND_SPOT else f'#{identity} 空地共视',
                       identity == self.selected) for identity,role,distance,value in snapshot.vehicle_projections
-                     if vehicle.image is raw]
+                     if calibrated_image]
         for target in snapshot.targets:
             if (target.identity == self.selected and target.vehicle and target.vehicle.camera == vehicle.camera
-                    and target.vehicle.bbox and vehicle.image is raw):
+                    and target.vehicle.bbox and exchange_image):
                 rectangles.append((target.vehicle.bbox,f'#{target.identity}','#fff4cf',True))
         self.vehicle_view.set_view(raw, rectangles, projected)
         uav = snapshot.uav

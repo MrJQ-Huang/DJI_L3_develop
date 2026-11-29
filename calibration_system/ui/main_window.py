@@ -1292,7 +1292,7 @@ class JointCalibrationWindow(QMainWindow):
         serial = self.overview_page._slot_serials[slot]
         packet = self.overview_page._raw_frames.get(serial)
         if packet is not None and time.monotonic() - packet[1] <= .5:
-            return packet[0]
+            return packet[0], serial
         return None
 
     def _air_ground_lidar(self, name):

@@ -6,7 +6,7 @@ from pathlib import Path
 import runpy
 from types import SimpleNamespace
 import time
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
@@ -16,11 +16,15 @@ import numpy as np
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication
 
-from calibration_system.air_ground.object_fusion import CO_OBSERVED, UAV_BLIND_SPOT, VEHICLE_ONLY
+from calibration_system.air_ground.object_fusion import CO_OBSERVED, Observation, UAV_BLIND_SPOT, VEHICLE_ONLY
+from calibration_system.air_ground.page import AirGroundPage
 from calibration_system.air_ground.recorder import SessionRecorder
+from calibration_system.air_ground.runtime import FusionRuntime
 from calibration_system.air_ground.uav_client import CAMERA_INFO, LENGTH, POINTS, RGB, STATUS
+from calibration_system.air_ground.vehicle_inputs import VehicleObservationCollector
 from calibration_system.air_ground.voxel_map import UAV_BLIND_SPOT as BLIND_VOXEL
 from calibration_system.integrated_calibration.page import IntegratedCalibrationPage
+from calibration_system.perception.calibration.session import CalibrationSession, CameraCalibration
 from calibration_system.ui.main_window import JointCalibrationWindow, PAGE_AIR_GROUND
 
 
@@ -123,7 +127,15 @@ def test_navigation_replay_projection_selection_and_shutdown(tmp_path):
             assert window.page_title.text() == '空地协同'
             assert window.pages.currentWidget().horizontalScrollBar().maximum() == 0
             assert page.map_view.gl is None
+            assert page.drawer_button.isChecked() and page.tabs.isVisible()
+            page.presentation.click()
+            assert not page.drawer_button.isChecked() and not page.tabs.isVisible()
+            page.presentation.click()
+            assert page.drawer_button.isChecked() and page.tabs.isVisible()
             page.drawer_button.click()
+            page.presentation.click()
+            page.presentation.click()
+            assert not page.drawer_button.isChecked() and not page.tabs.isVisible()
             window.sidebar_toggle_button.click()
             app.processEvents()
             assert window.pages.currentWidget().horizontalScrollBar().maximum() == 0
@@ -158,3 +170,80 @@ def test_navigation_replay_projection_selection_and_shutdown(tmp_path):
             app.processEvents()
         assert not page.runtime._thread.is_alive()
         assert not page.runtime.client._thread.is_alive()
+
+
+def test_authorized_preview_projection_without_yolo_exchange(tmp_path):
+    app = QApplication.instance() or QApplication([])
+    now = time.monotonic()
+    optical = np.array([[0., -1., 0., 0.], [0., 0., -1., 1.4], [1., 0., 0., 0.], [0., 0., 0., 1.]])
+    intrinsic = np.array([[180., 0., 120.], [0., 181., 80.], [0., 0., 1.]])
+    distortion = np.array([.01, 0., 0., 0., 0.])
+    collector = VehicleObservationCollector(tmp_path)
+    collector.session = CalibrationSession(
+        'bench', {'cam1': CameraCalibration('SN1', 240, 160, intrinsic, distortion, 'cam1_optical')},
+        {'AT128': {}}, {}, direct_transforms={('cam1', 'AT128'): optical},
+    )
+    runtime = FusionRuntime(collector)
+    registration = runtime.registration
+    registration.reference.tree = object()
+    registration.reference.world_from_lidar = np.eye(4)
+    registration.latest_pose, registration.last_valid = np.eye(4), now
+    registration.reseed(np.eye(4), force=True)
+    runtime._last_uav = (Observation((4., 0., .85, .55, .55, 1.7, 0.), 'person', .85, now,
+                                    'fused', .2, source_id=1),)
+    owner = SimpleNamespace(overview_page=SimpleNamespace(
+        _slot_serials=['SN1'], _raw_frames={'SN1': (np.zeros((160, 240, 3), np.uint8), now, None)},
+    ))
+    page = AirGroundPage(tmp_path, runtime=runtime,
+                         raw_frame=lambda cam: JointCalibrationWindow._air_ground_raw_frame(owner, cam))
+    try:
+        runtime._step(now, '')
+        snapshot = runtime.latest.read()
+        assert not (tmp_path / 'requests').exists() and snapshot.vehicle.image is None
+        assert snapshot.vehicle.projection_size == (240, 160)
+        np.testing.assert_array_equal(snapshot.vehicle.k, intrinsic.ravel())
+        np.testing.assert_array_equal(snapshot.vehicle.distortion, distortion)
+        np.testing.assert_array_equal(snapshot.vehicle.optical_from_lidar, optical)
+        page.present(snapshot)
+        assert '手动位姿强制锁定' in page.status.text()
+        assert page.vehicle_view.frame.width() == 240
+        assert len(page.vehicle_view.projections) == 1
+        assert 'UAV 透视补盲' in page.vehicle_view.projections[0][4]
+        assert not page.vehicle_view.rectangles
+
+        owner.overview_page._raw_frames['SN1'] = (np.zeros((160, 241, 3), np.uint8), now, None)
+        page.present(snapshot)
+        assert page.vehicle_view.frame.width() == 241 and not page.vehicle_view.projections
+        owner.overview_page._slot_serials[0] = 'SN2'
+        owner.overview_page._raw_frames['SN2'] = (np.zeros((160, 240, 3), np.uint8), now, None)
+        page.present(snapshot)
+        assert page.vehicle_view.frame.width() == 240 and not page.vehicle_view.projections
+
+        collector.session.local_errors[('cam1', 'AT128')] = ['qa_rejected']
+        runtime._step(now, '')
+        assert not runtime.latest.read().vehicle_projections
+    finally:
+        page.close()
+        app.processEvents()
+
+
+def test_manual_buttons_forward_force_option_and_zero_offsets(tmp_path):
+    app = QApplication.instance() or QApplication([])
+    page = AirGroundPage(tmp_path)
+    try:
+        with patch.object(page.runtime, 'command') as command:
+            page.coarse_lock.click()
+            page.force_lock.setChecked(True)
+            offsets = (1.2, -.7, .2, 12.)
+            for spin, offset in zip(page.adjust, offsets):
+                spin.setValue(offset)
+            page.apply_adjustment.click()
+            assert [spin.value() for spin in page.adjust] == [0.] * 4
+            page.apply_adjustment.click()
+            assert command.call_args_list == [
+                call('coarse', False), call('adjust', (offsets, True)),
+                call('adjust', ((0., 0., 0., 0.), True)),
+            ]
+    finally:
+        page.close()
+        app.processEvents()
