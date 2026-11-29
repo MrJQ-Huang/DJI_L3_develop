@@ -1,5 +1,28 @@
 # Hikrobot MVS integration
 
+Six-camera clock synchronization on THOR: see [PTP.md](PTP.md) for the
+verified PTP profile, host services, camera enable/check command and limits.
+
+## GUI acquisition defaults
+
+When an MV-CS023-series camera is opened by the GUI (including the primary,
+secondary, overview worker and FAST-Calib paths), automatic gain is disabled
+and gain 12 is requested and checked before acquisition. The connected
+CS023 units quantize this to approximately 11.9906; controls show the actual
+readback. Operators can still adjust gain after connection. Other camera
+models keep their gain settings; no camera user set is written.
+
+The overview retains the six serial-bound CAM positions and adds a separate
+three-position unbound preview row. Newly enumerated unbound cameras start
+preview automatically at up to 10 fps using the existing MVS backend.
+The row provides a manual device refresh button; there is no periodic
+background discovery. Extra devices are reported
+without replacing the six bound positions. Disconnecting an unbound preview
+pauses its automatic restart until manually connected or enabled through
+the global sensor action. Three unbound previews have a separate connection
+capacity from the six bound cameras. This does not bind a camera, assign
+intrinsics or enable synchronized triggering for the new device.
+
 This directory is the stable project location for the proprietary Hikrobot MVS
 SDK used by the two GigE cameras. The SDK payload is not committed because the
 current installation is about 529 MB and is governed by Hikrobot's license.

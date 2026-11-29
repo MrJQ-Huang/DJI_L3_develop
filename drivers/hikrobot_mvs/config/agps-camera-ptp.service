@@ -1,0 +1,12 @@
+[Unit]
+Description=AGPS camera network PTP master
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/sbin/ptp4l -f /etc/linuxptp/agps-camera.conf -m
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -3,21 +3,12 @@
 
 import argparse
 import json
-import math
-import re
 import sys
 
 import rclpy
 from rclpy.node import Node
-from visualization_msgs.msg import Marker, MarkerArray
-
-
-DETAIL_PATTERN = re.compile(
-    r"r=(?P<range>-?[0-9.]+) m\s+az=(?P<az>-?[0-9.]+) deg.*"
-    r"el=(?P<el>-?[0-9.]+) deg\s+RCS=(?P<rcs>-?[0-9.]+) dBsm\s+"
-    r"PPV=(?P<ppv>-?[0-9.]+)%",
-    re.DOTALL,
-)
+from visualization_msgs.msg import MarkerArray
+from .marker_payload import marker_message_to_payload
 
 
 class MarkerStream(Node):
@@ -26,27 +17,7 @@ class MarkerStream(Node):
         self.create_subscription(MarkerArray, topic, self.callback, 10)
 
     def callback(self, message):
-        sphere = next((item for item in message.markers
-                       if item.type == Marker.SPHERE and item.action == Marker.ADD), None)
-        if sphere is None:
-            self.emit({"detected": False})
-            return
-        label = next((item.text for item in message.markers
-                      if item.type == Marker.TEXT_VIEW_FACING and item.action == Marker.ADD), "")
-        x, y, z = sphere.pose.position.x, sphere.pose.position.y, sphere.pose.position.z
-        result = {
-            "detected": True,
-            "frame_id": sphere.header.frame_id,
-            "stamp_ns": sphere.header.stamp.sec * 1_000_000_000 + sphere.header.stamp.nanosec,
-            "x": x, "y": y, "z": z,
-            "range": math.sqrt(x * x + y * y + z * z),
-            "azimuth": math.degrees(math.atan2(y, x)),
-            "elevation": math.degrees(math.atan2(z, math.hypot(x, y))),
-        }
-        match = DETAIL_PATTERN.search(label)
-        if match:
-            result.update({name: float(value) for name, value in match.groupdict().items()})
-        self.emit(result)
+        self.emit(marker_message_to_payload(message))
 
     @staticmethod
     def emit(value):

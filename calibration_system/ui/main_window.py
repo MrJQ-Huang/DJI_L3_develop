@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
-"""Hikrobot camera GUI for paired capture, calibration, and live board pose."""
+"""Sensor workbench with independent camera debugging and joint calibration."""
 
 import argparse
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
-from ctypes import c_bool
 import csv
 from datetime import datetime
 import json
@@ -13,14 +11,12 @@ from pathlib import Path
 import shlex
 import signal
 import sys
-from threading import Event
 import time
 
 import cv2
 import numpy as np
-from PyQt5.QtCore import QProcess, QPointF, QRectF, QSize, Qt, QThread, QTimer, pyqtSignal
-from PyQt5.QtGui import (QBrush, QColor, QFont, QImage, QKeySequence,
-                         QPainter, QPen, QPixmap)
+from PyQt5.QtCore import QProcess, QProcessEnvironment, QSize, Qt, QTimer, pyqtSignal
+from PyQt5.QtGui import QColor, QImage, QKeySequence, QPixmap
 from PyQt5.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox,
                              QFileDialog, QHBoxLayout, QInputDialog,
                              QGridLayout, QHeaderView, QLabel, QLineEdit,
@@ -30,22 +26,29 @@ from PyQt5.QtWidgets import (QApplication, QCheckBox, QComboBox, QDoubleSpinBox,
                              QTabWidget, QSplitter,
                              QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
-from calibration_system.camera.intrinsic_calibration import object_grid
-from calibration_system.camera.hikrobot_capture import (
-    DEFAULT_MVS, camera_metadata, check, enumerate_cameras, grab_frame,
-    load_sdk, select_camera, verify_camera_identity)
-from calibration_system.camera.stereo_dialog import StereoCalibrationDialog
-from calibration_system.core.theme import COLORS, apply_theme
-from calibration_system.lidar.cam1_at128p_page import Cam1At128pCalibPage
-from calibration_system.lidar.page import LidarPage
+from calibration_system.integrated_calibration.camera.hikrobot_capture import (
+    DEFAULT_MVS, check, enumerate_cameras, load_sdk, select_camera)
+from calibration_system.integrated_calibration.camera.runtime import (
+    CameraWorker, PreviewCameraWorker, DUAL_PREVIEW_FPS)
+from calibration_system.integrated_calibration.core.theme import COLORS, apply_theme
+from calibration_system.integrated_calibration.page import IntegratedCalibrationPage
+from calibration_system.ui.lidar_page import PerceptionLidarPage
+from calibration_system.ui.detection_overlay import DetectionLabel
+from calibration_system.ui.detection_debug import DetectionDebugPanel
+from calibration_system.ui.camera_debug_controls import build_debug_controls
+from calibration_system.ui.camera_discovery import CameraDiscoveryTask
 from calibration_system.radar.calibration import (
     POINT_FIELDS as RADAR_POINT_FIELDS, rigid_transform,
     rotation_to_quaternion, rotation_to_rpy)
 from calibration_system.radar.view import RadarPointCloudView, RadarRangePanel
+from calibration_system.radar.filter_controls import CornerFilterControls
+from calibration_system.radar.filter_store import filter_settings_path
 from calibration_system.ui.components import (
     Panel, SectionHeader, SharedLogPanel, SharedLogProxy, StatusChip, ViewportLayout,
     configure_readout)
-from calibration_system.ui.overview_page import OverviewPage
+from calibration_system.ui.overview_page import OverviewPage, UNBOUND_CAMERA_SLOTS
+from calibration_system.integrated_calibration.camera.bindings import (
+    BOUND_CAMERA_COUNT, CAMERA_POSITIONS, position_number, resolve_positions)
 from calibration_system.ui.icons import lab_brand_icon, navigation_icon, sidebar_toggle_icon
 from calibration_system.ui.shared_logging import LogLevel, LogSource, SharedLogBus
 
@@ -56,17 +59,20 @@ PAGE_CAMERA = 1
 PAGE_RADAR = 2
 PAGE_LIDAR = 3
 PAGE_CAM_LIDAR = 4
-CAMERA_POSITIONS = {
-    "DB2189859": "cam1",
-    "DB2189878": "cam2",
-    "DB2189768": "cam3",
-    "DB2189776": "cam4",
-    "DB2189853": "cam5",
-    "DB2189874": "cam6",
-}
-MAX_CAMERA_STREAMS = 6
-DUAL_PREVIEW_FPS = 30.0
-CAMERA_PACKET_DELAY_TICKS = 400
+NAVIGATION_ORDER = (PAGE_OVERVIEW, PAGE_CAMERA, PAGE_LIDAR, PAGE_RADAR, PAGE_CAM_LIDAR)
+PAGE_LABELS = ("总览", "相机调试", "毫米波雷达", "激光雷达", "联合标定")
+MAX_CAMERA_STREAMS = BOUND_CAMERA_COUNT
+MAX_UNBOUND_STREAMS = UNBOUND_CAMERA_SLOTS
+
+
+def radar_process_environment(workspace):
+    """Numeric container users need a writable ROS log directory."""
+    environment = QProcessEnvironment.systemEnvironment()
+    log_dir = environment.value("ROS_LOG_DIR") or str(
+        Path(workspace).expanduser().resolve() / "log" / f"ros-{os.getuid()}")
+    Path(log_dir).mkdir(parents=True, exist_ok=True)
+    environment.insert("ROS_LOG_DIR", log_dir)
+    return environment
 
 
 def _page_scroll_container(page):
@@ -82,101 +88,9 @@ def _page_scroll_container(page):
     return scroll
 
 
-def _legacy_rigid_transform(source, target):
-    """Return R, t for target = R @ source + t using paired Nx3 points."""
-    source = np.asarray(source, dtype=np.float64)
-    target = np.asarray(target, dtype=np.float64)
-    source_center = source.mean(axis=0)
-    target_center = target.mean(axis=0)
-    source_zero = source - source_center
-    target_zero = target - target_center
-    if np.linalg.matrix_rank(source_zero) < 2 or np.linalg.matrix_rank(target_zero) < 2:
-        raise RuntimeError("标定点接近共线；需要增加左右位置或不同高度位置")
-    u, _singular, vt = np.linalg.svd(source_zero.T @ target_zero)
-    rotation = vt.T @ u.T
-    if np.linalg.det(rotation) < 0:
-        vt[-1, :] *= -1
-        rotation = vt.T @ u.T
-    translation = target_center - rotation @ source_center
-    return rotation, translation
-
-
-def _legacy_rotation_to_rpy(rotation):
-    """Return intrinsic XYZ roll/pitch/yaw radians for a rotation matrix."""
-    pitch = np.arctan2(-rotation[2, 0], np.hypot(rotation[0, 0], rotation[1, 0]))
-    if abs(np.cos(pitch)) > 1e-8:
-        roll = np.arctan2(rotation[2, 1], rotation[2, 2])
-        yaw = np.arctan2(rotation[1, 0], rotation[0, 0])
-    else:
-        roll = np.arctan2(-rotation[1, 2], rotation[1, 1])
-        yaw = 0.0
-    return np.array([roll, pitch, yaw])
-
-
-def _legacy_rotation_to_quaternion(rotation):
-    """Return quaternion x, y, z, w for a proper rotation matrix."""
-    trace = np.trace(rotation)
-    if trace > 0:
-        scale = np.sqrt(trace + 1.0) * 2
-        qw = 0.25 * scale
-        qx = (rotation[2, 1] - rotation[1, 2]) / scale
-        qy = (rotation[0, 2] - rotation[2, 0]) / scale
-        qz = (rotation[1, 0] - rotation[0, 1]) / scale
-    else:
-        index = int(np.argmax(np.diag(rotation)))
-        if index == 0:
-            scale = np.sqrt(1.0 + rotation[0, 0] - rotation[1, 1] - rotation[2, 2]) * 2
-            qw = (rotation[2, 1] - rotation[1, 2]) / scale
-            qx = 0.25 * scale
-            qy = (rotation[0, 1] + rotation[1, 0]) / scale
-            qz = (rotation[0, 2] + rotation[2, 0]) / scale
-        elif index == 1:
-            scale = np.sqrt(1.0 + rotation[1, 1] - rotation[0, 0] - rotation[2, 2]) * 2
-            qw = (rotation[0, 2] - rotation[2, 0]) / scale
-            qx = (rotation[0, 1] + rotation[1, 0]) / scale
-            qy = 0.25 * scale
-            qz = (rotation[1, 2] + rotation[2, 1]) / scale
-        else:
-            scale = np.sqrt(1.0 + rotation[2, 2] - rotation[0, 0] - rotation[1, 1]) * 2
-            qw = (rotation[1, 0] - rotation[0, 1]) / scale
-            qx = (rotation[0, 2] + rotation[2, 0]) / scale
-            qy = (rotation[1, 2] + rotation[2, 1]) / scale
-            qz = 0.25 * scale
-    return np.array([qx, qy, qz, qw])
-
-
-def frame_rate_state(camera, sdk):
-    enabled = c_bool()
-    check(camera.MV_CC_GetBoolValue("AcquisitionFrameRateEnable", enabled), "read frame rate mode")
-    value = sdk.MVCC_FLOATVALUE()
-    check(camera.MV_CC_GetFloatValue("AcquisitionFrameRate", value), "read frame rate")
-    return bool(enabled.value), float(value.fCurValue)
-
-
-def set_frame_rate_state(camera, enabled, fps):
-    check(camera.MV_CC_SetBoolValue("AcquisitionFrameRateEnable", True), "enable frame rate control")
-    check(camera.MV_CC_SetFloatValue("AcquisitionFrameRate", float(fps)), "set frame rate")
-    check(camera.MV_CC_SetBoolValue("AcquisitionFrameRateEnable", bool(enabled)), "restore frame rate mode")
-
-
-def configure_packet_pacing(camera, sdk):
-    delay = sdk.MVCC_INTVALUE_EX()
-    check(camera.MV_CC_GetIntValueEx("GevSCPD", delay), "read packet delay")
-    # Verified on the six installed cameras; their timestamp clocks differ,
-    # so timestamp frequency is not a reliable packet-delay conversion.
-    target = CAMERA_PACKET_DELAY_TICKS
-    target = max(int(delay.nMin), min(int(delay.nMax), target))
-    check(camera.MV_CC_SetIntValueEx("GevSCPD", target), "pace GigE packets")
-    return int(delay.nCurValue), target
-
-
-def restore_packet_pacing(camera, original_ticks):
-    check(camera.MV_CC_SetIntValueEx("GevSCPD", int(original_ticks)), "restore GigE packet delay")
-
-
 def unique_camera_serials(cameras):
     return sorted({entry["serial"] for entry in cameras},
-                  key=lambda serial: (CAMERA_POSITIONS.get(serial, "cam9"), serial))
+                  key=lambda serial: (position_number(serial, CAMERA_POSITIONS), serial))
 
 
 def camera_position(serial):
@@ -188,7 +102,7 @@ def camera_position(serial):
 
 def capture_root(folder):
     """A selected camera folder and its parent share the same capture root."""
-    if folder.name.startswith(tuple(f"{position}_parm_{kind}_" for position in CAMERA_POSITIONS.values()
+    if folder.name.startswith(tuple(f"cam{position}_parm_{kind}_" for position in range(1, BOUND_CAMERA_COUNT + 1)
                                     for kind in ("inside", "outside"))):
         return folder.parent
     return folder
@@ -203,82 +117,6 @@ def capture_directory(folder, serial, kind):
 def new_frame_stats():
     return {name: {"frames": 0, "incomplete": 0, "lost_packets": 0, "read_errors": 0}
             for name in ("camera1", "camera2")}
-
-
-class PreviewCameraWorker(QThread):
-    frame_ready = pyqtSignal(str, object)
-    stream_started = pyqtSignal(str)
-    stream_error = pyqtSignal(str, str)
-
-    def __init__(self, sdk, selected, parent=None):
-        super().__init__(parent)
-        self.sdk = sdk
-        self.selected = selected
-        self.serial = selected["serial"]
-        self.active = False
-        self._stop = Event()
-
-    def request_stop(self):
-        self._stop.set()
-
-    def run(self):
-        camera = None
-        created = opened = grabbing = False
-        original_trigger = original_rate = original_delay = None
-        try:
-            camera = self.sdk.MvCamera()
-            check(camera.MV_CC_CreateHandle(self.selected["device_info"]), "create preview handle")
-            created = True
-            check(camera.MV_CC_OpenDevice(self.sdk.MV_ACCESS_Exclusive, 0), "open preview camera")
-            opened = True
-            verify_camera_identity(camera, self.sdk, self.serial)
-            trigger = self.sdk.MVCC_ENUMVALUE()
-            if camera.MV_CC_GetEnumValue("TriggerMode", trigger) == 0:
-                original_trigger = int(trigger.nCurValue)
-            check(camera.MV_CC_SetEnumValue("TriggerMode", self.sdk.MV_TRIGGER_MODE_OFF),
-                  "disable preview trigger")
-            original_rate = frame_rate_state(camera, self.sdk)
-            set_frame_rate_state(camera, True, DUAL_PREVIEW_FPS)
-            original_delay, _ = configure_packet_pacing(camera, self.sdk)
-            if self._stop.is_set():
-                return
-            check(camera.MV_CC_StartGrabbing(), "start preview camera")
-            grabbing = True
-            self.active = True
-            self.stream_started.emit(self.serial)
-            while not self._stop.is_set():
-                started = time.monotonic()
-                try:
-                    frame, info = grab_frame(camera, self.sdk, 100)
-                    if not info["lost_packets"] and not self._stop.is_set():
-                        self.frame_ready.emit(self.serial, frame)
-                except RuntimeError:
-                    pass
-                self._stop.wait(max(0.0, 1.0 / DUAL_PREVIEW_FPS - (time.monotonic() - started)))
-        except (RuntimeError, OSError, ValueError) as exc:
-            if not self._stop.is_set():
-                self.stream_error.emit(self.serial, str(exc))
-        finally:
-            self.active = False
-            if camera is not None:
-                operations = []
-                if grabbing:
-                    operations.append(lambda: camera.MV_CC_StopGrabbing())
-                if opened:
-                    if original_rate is not None:
-                        operations.append(lambda: set_frame_rate_state(camera, *original_rate))
-                    if original_delay is not None:
-                        operations.append(lambda: restore_packet_pacing(camera, original_delay))
-                    if original_trigger is not None:
-                        operations.append(lambda: camera.MV_CC_SetEnumValue("TriggerMode", original_trigger))
-                    operations.append(lambda: camera.MV_CC_CloseDevice())
-                if created:
-                    operations.append(lambda: camera.MV_CC_DestroyHandle())
-                for operation in operations:
-                    try:
-                        operation()
-                    except (RuntimeError, OSError):
-                        pass
 
 
 def next_frame_path(folder):
@@ -373,6 +211,8 @@ def find_intrinsics_files(selected, settings=None, output_dir=None):
              Path.home() / "桌面/相机内参标定" / serial]
     if serial in CAMERA_POSITIONS:
         roots.append(capture_directory(Path.home() / "桌面", serial, "inside"))
+        # Physical slot labels may change; saved calibration identity does not.
+        roots.extend((Path.home() / "桌面").glob(f"cam*_parm_inside_{serial}"))
     paths = set()
     for root in roots:
         if root.is_dir():
@@ -382,6 +222,8 @@ def find_intrinsics_files(selected, settings=None, output_dir=None):
         if serial in CAMERA_POSITIONS:
             inside_dir = capture_directory(output_dir, serial, "inside")
             paths.update(path.resolve() for path in inside_dir.glob("calibration_*/intrinsics.json"))
+            for legacy_dir in capture_root(output_dir).glob(f"cam*_parm_inside_{serial}"):
+                paths.update(path.resolve() for path in legacy_dir.rglob("intrinsics.json"))
     candidates = []
     size = (int(settings["Width"]), int(settings["Height"])) if settings else None
     for path in paths:
@@ -394,83 +236,6 @@ def find_intrinsics_files(selected, settings=None, output_dir=None):
             continue
     return sorted(candidates, key=lambda item: (
         0 if "calibration_recommended" in str(item[0]) else 1, -item[0].stat().st_mtime))
-
-
-def estimate_board_pose(image, K, D, square_mm):
-    """Return detected corners, pose, board-center XYZ/range, and RMS."""
-    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    found, corners = cv2.findChessboardCornersSB(gray, (9, 6))
-    if not found:
-        return None
-    grid = object_grid(square_mm)
-    success, rvec, tvec = cv2.solvePnP(grid, corners, K, D)
-    if not success:
-        return None
-    R, _ = cv2.Rodrigues(rvec)
-    center = (R @ np.array([[4 * square_mm], [2.5 * square_mm], [0.0]]) + tvec).reshape(3)
-    projected, _ = cv2.projectPoints(grid, rvec, tvec, K, D)
-    residual = projected.reshape(-1, 2) - corners.reshape(-1, 2)
-    rms = float(np.sqrt(np.mean(np.sum(residual ** 2, axis=1))))
-    return {"corners": corners, "rvec": rvec, "tvec": tvec,
-            "center_mm": center, "range_mm": float(np.linalg.norm(center)), "rms_px": rms}
-
-
-class RadarTopDownView(QWidget):
-    """Compact top-down view of the tracked corner reflector."""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.detection = None
-        self.max_range_m = 20.0
-        self.setMinimumSize(320, 280)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-
-    def set_detection(self, detection):
-        self.detection = detection
-        self.update()
-
-    def paintEvent(self, _event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        painter.fillRect(self.rect(), QColor(COLORS["canvas"]))
-        margin = 28.0
-        area = QRectF(margin, margin, max(1.0, self.width() - 2 * margin),
-                      max(1.0, self.height() - 2 * margin))
-        origin = QPointF(area.center().x(), area.bottom())
-        scale = min(area.height() / self.max_range_m,
-                    area.width() / (2.0 * self.max_range_m))
-
-        painter.setFont(QFont("Sans", 10))
-        for distance in range(0, int(self.max_range_m) + 1, 5):
-            y = origin.y() - distance * scale
-            painter.setPen(QPen(QColor(COLORS["plot_grid_major"]), 1))
-            painter.drawLine(QPointF(area.left(), y), QPointF(area.right(), y))
-            painter.setPen(QColor(COLORS["canvas_text"]))
-            painter.drawText(QPointF(area.left() + 3, y - 3), f"{distance} m")
-        for lateral in range(-int(self.max_range_m), int(self.max_range_m) + 1, 5):
-            x = origin.x() - lateral * scale
-            painter.setPen(QPen(QColor(COLORS["plot_grid"]), 1))
-            painter.drawLine(QPointF(x, area.top()), QPointF(x, area.bottom()))
-
-        painter.setPen(QPen(QColor(COLORS["primary"]), 2))
-        painter.setBrush(QBrush(QColor(COLORS["primary"])))
-        painter.drawEllipse(origin, 4, 4)
-        painter.setPen(QColor(COLORS["canvas_title"]))
-        painter.drawText(QPointF(origin.x() + 7, origin.y() - 5), "ARS548")
-
-        if not self.detection or not self.detection.get("detected"):
-            painter.setPen(QColor(COLORS["canvas_text"]))
-            painter.setFont(QFont("Sans", 12))
-            painter.drawText(area, Qt.AlignCenter, "等待角反检测")
-            return
-
-        target = QPointF(origin.x() - self.detection["y"] * scale,
-                         origin.y() - self.detection["x"] * scale)
-        painter.setPen(QPen(QColor(COLORS["warning"]), 2))
-        painter.drawLine(origin, target)
-        painter.setPen(QPen(QColor(COLORS["surface"]), 2))
-        painter.setBrush(QBrush(QColor(COLORS["error"])))
-        painter.drawEllipse(target, 8, 8)
 
 
 class RadarPage(QWidget):
@@ -491,21 +256,12 @@ class RadarPage(QWidget):
         self.connect_button = QPushButton("连接雷达显示")
         self.connect_button.setObjectName("primaryButton")
         controls.addWidget(self.connect_button)
-        distance_row = QHBoxLayout()
-        distance_row.addWidget(QLabel("距离 (m，0=自动)"))
-        self.expected_range = QDoubleSpinBox()
-        self.expected_range.setRange(0.0, 20.0)
-        self.expected_range.setDecimals(1)
-        self.expected_range.setValue(0.0)
-        distance_row.addWidget(self.expected_range)
-        distance_row.addWidget(QLabel("±"))
-        self.range_tolerance = QDoubleSpinBox()
-        self.range_tolerance.setRange(0.2, 10.0)
-        self.range_tolerance.setDecimals(1)
-        self.range_tolerance.setValue(1.5)
-        distance_row.addWidget(self.range_tolerance)
+        self.filter_controls = CornerFilterControls()
+        self.expected_range = self.filter_controls.inputs["expected_range_m"]
+        self.range_tolerance = self.filter_controls.inputs["expected_range_tolerance_m"]
         self.reacquire_button = QPushButton("重新捕获角反")
-        self.reacquire_button.setToolTip("角反移动并停稳后点击；清空旧样本并在下一帧重新选择目标")
+        self.reacquire_button.setToolTip("应用当前角反参数，清空旧样本并在下一帧重新选择候选")
+        self.reacquire_button.setEnabled(False)
         controls.addWidget(self.reacquire_button)
         self.session_label = QLabel("点位文件：未设置")
         self.session_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -551,9 +307,6 @@ class RadarPage(QWidget):
         right_column.setMinimumWidth(280)
         self.inspector = right_column
         self.range_panel = RadarRangePanel()
-        self.expected_range.valueChanged.connect(self._update_range_targets)
-        self.range_tolerance.valueChanged.connect(self._update_range_targets)
-        self._update_range_targets()
         right_column.addTab(_page_scroll_container(self.range_panel), "角反监测")
 
         acquisition = Panel(right_column)
@@ -626,16 +379,24 @@ class RadarPage(QWidget):
         form.addWidget(self.point_count)
         acquisition.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
         right_column.addTab(_page_scroll_container(acquisition), "采集点位")
+        right_column.addTab(_page_scroll_container(self.filter_controls), "角反参数")
         data_source = QWidget()
         source_layout = QVBoxLayout(data_source)
-        source_layout.addLayout(distance_row)
+        source_layout.addWidget(QLabel("显示比例"))
+        self.point_ratio = QComboBox()
+        for percent in RadarPointCloudView.DISPLAY_RATIOS:
+            self.point_ratio.addItem("100%（全部）" if percent == 100 else f"{percent}%", percent)
+        self.point_ratio.setToolTip("按当前帧有效点数等间隔抽样；不改变雷达输出、角反筛选或采点。")
+        self.point_ratio.currentIndexChanged.connect(self._update_point_ratio)
+        source_layout.addWidget(self.point_ratio)
+        self._pointcloud_meta = None
         # Vertical arrangement keeps topic and frame names readable in the inspector.
         while stream_row.count():
             item = stream_row.takeAt(0)
             if item.widget() is not None:
                 source_layout.addWidget(item.widget())
         source_layout.addStretch(1)
-        right_column.addTab(data_source, "数据源")
+        right_column.addTab(_page_scroll_container(data_source), "点云设置")
         live_row.addWidget(right_column)
         live_row.setStretchFactor(0, 3)
         live_row.setStretchFactor(1, 2)
@@ -698,9 +459,32 @@ class RadarPage(QWidget):
         table_layout.addWidget(self.result)
         self.workspace.addTab(table_panel, "点位数据与外参")
 
-    def _update_range_targets(self):
-        self.range_panel.set_targets(
-            self.expected_range.value(), self.range_tolerance.value())
+    def _update_range_targets(self, values):
+        self.range_panel.set_targets(values["expected_range_m"], values["expected_range_tolerance_m"])
+
+    def set_pointcloud_payload(self, data):
+        points = data.get("points") or []
+        frame_id = data.get("frame_id") or "continental"
+        self._pointcloud_meta = (frame_id, data.get("total_count", len(points)),
+                                 bool(data.get("truncated")))
+        self.pointcloud_view.set_source_label("RADAR", frame_id)
+        self.pointcloud_view.set_points(points)
+        self.pointcloud_view.set_stream_state("online")
+        self._update_point_count()
+
+    def _update_point_ratio(self, _index):
+        self.pointcloud_view.set_point_ratio(self.point_ratio.currentData())
+        self._update_point_count()
+
+    def _update_point_count(self):
+        if self._pointcloud_meta is None:
+            return
+        frame_id, total, truncated = self._pointcloud_meta
+        count = len(self.pointcloud_view.points)
+        ratio = self.pointcloud_view.point_ratio
+        label = ("源帧截断" if truncated else
+                 "全部有效检测点" if ratio == 100 else "比例抽样")
+        self.pointcloud_frame.setText(f"{frame_id} · {count:,}/{total:,} 点 · {ratio}% · {label}")
 
     def _update_reference_summary(self, *_args):
         xyz = ", ".join(f"{spin.value():.4f}" for spin in self.reference_spins)
@@ -724,10 +508,21 @@ class JointCalibrationWindow(QMainWindow):
         # the latest status independently of the log source.
         self._last_sensor_log_statuses = {}
         self.sdk = None
+        self._camera_discovery = None
+        self._camera_discovery_attempted = False
+        self._start_all_after_discovery = False
         self.camera = None
         self.secondary_camera = None
         self.preview_workers = {}
         self._stopping_preview_workers = {}
+        self._pending_secondary_serial = None
+        self._pending_primary_serial = None
+        self._closing = False
+        self._shutdown_complete = False
+        self._close_retry_timer = QTimer(self)
+        self._close_retry_timer.setSingleShot(True)
+        self._close_retry_timer.timeout.connect(self.close)
+        self._current_snapshot = self._secondary_snapshot = None
         self._all_sensors_requested = False
         self._sensor_start_queue = deque()
         self._sensor_start_timer = QTimer(self)
@@ -737,12 +532,6 @@ class JointCalibrationWindow(QMainWindow):
         self.camera_enumeration_error = ""
         self.selected = None
         self.secondary_selected = None
-        self.trigger_original = None
-        self.secondary_trigger_original = None
-        self.primary_rate_before_dual = None
-        self.secondary_rate_before_dual = None
-        self.primary_packet_delay_before_dual = None
-        self.secondary_packet_delay_before_dual = None
         self.current_frame = None
         self.current_frame_info = None
         self.current_frame_host_ns = None
@@ -770,13 +559,12 @@ class JointCalibrationWindow(QMainWindow):
         self.radar_samples = deque(maxlen=300)
         self.radar_records = []
         self.updating_radar_table = False
-        self.pose_executor = ThreadPoolExecutor(max_workers=1)
-        self.pose_future = None
-        self.pose_visualization = None
         self.setting_gain_slider = False
         self.gain_min = 0.0
         self.gain_max = 1.0
         self.last_gain_requested = None
+        self.setting_secondary_gain = False
+        self.secondary_gain_min, self.secondary_gain_max = 0., 1.
         self.timer = QTimer(self)
         self.timer.setInterval(50)
         self.timer.timeout.connect(self.update_frame)
@@ -796,147 +584,7 @@ class JointCalibrationWindow(QMainWindow):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
 
-        controls_panel = Panel(root)
-        controls_layout = QVBoxLayout(controls_panel)
-        controls_layout.setContentsMargins(14, 10, 14, 10)
-        controls_layout.setSpacing(6)
-
-        camera_row = QHBoxLayout()
-        camera_row.setSpacing(6)
-        camera_row.addWidget(QLabel("设备"))
-        self.camera_combo = QComboBox()
-        self.camera_combo.setMinimumWidth(0)
-        self.camera_combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        camera_row.addWidget(self.camera_combo, 1)
-        self.refresh_button = QPushButton("刷新设备")
-        self.refresh_button.clicked.connect(self.refresh_cameras)
-        camera_row.addWidget(self.refresh_button)
-        self.connect_button = QPushButton("连接相机")
-        self.connect_button.setObjectName("primaryButton")
-        self.connect_button.clicked.connect(self.toggle_camera)
-        camera_row.addWidget(self.connect_button)
-
-        folder_row = QHBoxLayout()
-        folder_row.setSpacing(6)
-        self.folder_label = QLabel("图片目录：未选择")
-        self.folder_label.setObjectName("mutedText")
-        self.folder_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        self.folder_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        folder_row.addWidget(self.folder_label, 1)
-        self.folder_button = QPushButton("选择图片文件夹")
-        self.folder_button.clicked.connect(self.choose_folder)
-        folder_row.addWidget(self.folder_button)
-        self.save_button = QPushButton("保存图片 + JSON")
-        self.save_button.setObjectName("primaryButton")
-        self.save_button.clicked.connect(self.save_frame)
-        camera_row.addWidget(self.save_button)
-        QShortcut(QKeySequence(Qt.Key_Space), self, activated=self.save_frame)
-
-        pair_row = QHBoxLayout()
-        pair_row.setSpacing(6)
-        self.pair_toggle = QCheckBox("外参配对采集")
-        pair_row.addWidget(self.pair_toggle)
-        self.pair_toggle.toggled.connect(self.on_pair_toggled)
-        pair_row.addWidget(QLabel("组号"))
-        self.pair_spin = QSpinBox()
-        self.pair_spin.setRange(1, 999999)
-        self.pair_spin.setEnabled(False)
-        self.pair_toggle.toggled.connect(self.pair_spin.setEnabled)
-        pair_row.addWidget(self.pair_spin)
-        next_pair = QPushButton("下一组")
-        next_pair.clicked.connect(lambda: self.pair_spin.setValue(self.pair_spin.value() + 1))
-        pair_row.addWidget(next_pair)
-        pair_hint = QLabel("两台相机时左右预览、空格保存一组；固定棋盘后拍摄，再点“下一组”")
-        pair_hint.setObjectName("mutedText")
-        pair_hint.setWordWrap(True)
-        pair_hint.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
-        pair_hint.setMinimumWidth(0)
-        pair_row.addStretch(1)
-        self.stereo_button = QPushButton("双相机棋盘格外参…")
-        self.stereo_button.clicked.connect(self.open_stereo_dialog)
-        pair_row.addWidget(self.stereo_button)
-
-        calibration_row = QHBoxLayout()
-        calibration_row.setSpacing(6)
-        calibration_row.addWidget(QLabel("棋盘格距 (mm)"))
-        self.square_spin = QDoubleSpinBox()
-        self.square_spin.setRange(0.01, 1000.0)
-        self.square_spin.setDecimals(3)
-        self.square_spin.setValue(args.square_mm)
-        calibration_row.addWidget(self.square_spin)
-        self.calibrate_button = QPushButton("一键生成内参")
-        self.calibrate_button.clicked.connect(self.start_calibration)
-        calibration_row.addWidget(self.calibrate_button)
-        self.pose_toggle = QCheckBox("实时位姿")
-        self.pose_toggle.setEnabled(False)
-        self.pose_toggle.toggled.connect(self.on_pose_toggled)
-        calibration_row.addWidget(self.pose_toggle)
-        calibration_row.addStretch(1)
-
-        intrinsics_row = QHBoxLayout()
-        intrinsics_row.setSpacing(6)
-        intrinsics_row.addWidget(QLabel("内参文件"))
-        self.intrinsics_label = QLineEdit()
-        self.intrinsics_label.setReadOnly(True)
-        self.intrinsics_label.setPlaceholderText("连接相机后自动查找 intrinsics.json")
-        intrinsics_row.addWidget(self.intrinsics_label, 1)
-        self.find_intrinsics_button = QPushButton("查找已有内参")
-        self.find_intrinsics_button.clicked.connect(self.choose_found_intrinsics)
-        intrinsics_row.addWidget(self.find_intrinsics_button)
-        self.intrinsics_button = QPushButton("浏览内参文件…")
-        self.intrinsics_button.clicked.connect(self.choose_intrinsics)
-        intrinsics_row.addWidget(self.intrinsics_button)
-
-        gain_row = QHBoxLayout()
-        gain_row.setSpacing(6)
-        gain_row.addWidget(QLabel("增益"))
-        self.gain_slider = QSlider(Qt.Horizontal)
-        self.gain_slider.setEnabled(False)
-        self.gain_slider.valueChanged.connect(self.set_gain)
-        gain_row.addWidget(self.gain_slider, 1)
-        gain_row.addWidget(QLabel("输入"))
-        self.gain_spin = QDoubleSpinBox()
-        self.gain_spin.setDecimals(2)
-        self.gain_spin.setSingleStep(0.1)
-        self.gain_spin.setKeyboardTracking(False)
-        self.gain_spin.setEnabled(False)
-        self.gain_spin.valueChanged.connect(self.set_gain_value)
-        gain_row.addWidget(self.gain_spin)
-        self.apply_gain_button = QPushButton("应用增益")
-        self.apply_gain_button.setEnabled(False)
-        self.apply_gain_button.clicked.connect(self.apply_gain_input)
-        gain_row.addWidget(self.apply_gain_button)
-        self.gain_label = QLabel("未连接")
-        self.gain_label.setToolTip("相机 SDK 读取的实际增益；设备可能只支持离散档位")
-        gain_row.addWidget(self.gain_label)
-        self.secondary_gain_label = QLabel("相机 2 增益")
-        self.secondary_gain_spin = QDoubleSpinBox()
-        self.secondary_gain_spin.setDecimals(2)
-        self.secondary_gain_spin.setSingleStep(0.1)
-        self.secondary_gain_spin.setKeyboardTracking(False)
-        self.secondary_gain_spin.valueChanged.connect(self.set_secondary_gain)
-        self.secondary_gain_actual = QLabel("")
-        for widget in (self.secondary_gain_label, self.secondary_gain_spin, self.secondary_gain_actual):
-            gain_row.addWidget(widget)
-            widget.hide()
-        controls_layout.addLayout(camera_row)
-        layout.addWidget(controls_panel)
-        self.camera_tasks = QTabWidget()
-        self.camera_tasks.setObjectName("workbenchTabs")
-        for title, rows in (("采集与配对", (folder_row, pair_row)),
-                            ("内参与棋盘位姿", (calibration_row, intrinsics_row)),
-                            ("图像参数", (gain_row,))):
-            pane = QWidget()
-            pane_layout = QVBoxLayout(pane)
-            pane_layout.setContentsMargins(12, 9, 12, 9)
-            pane_layout.setSpacing(7)
-            for row in rows:
-                pane_layout.addLayout(row)
-            if title == "采集与配对":
-                pane_layout.addWidget(pair_hint)
-            pane_layout.addStretch(1)
-            self.camera_tasks.addTab(pane, title)
-        self.camera_tasks.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
+        build_debug_controls(self, root, layout)
 
         preview_panel = Panel(root, "visualPanel")
         preview_panel.setMinimumHeight(160)
@@ -945,14 +593,14 @@ class JointCalibrationWindow(QMainWindow):
         preview_layout.setContentsMargins(12, 10, 12, 12)
         preview_layout.setSpacing(6)
         preview_layout.addWidget(SectionHeader("相机实时预览"))
-        preview_panel.setToolTip("当前接收帧和可选棋盘位姿叠加；预览保持原始图像比例")
+        preview_panel.setToolTip("两路独立调试画面；预览保持原始图像比例")
 
         self.preview_grid = QGridLayout()
         self.preview_grid.setContentsMargins(0, 0, 0, 0)
         self.preview_grid.setHorizontalSpacing(10)
         self.preview_grid.setVerticalSpacing(8)
         self.preview_grid.setColumnStretch(0, 1)
-        self.preview_grid.setColumnStretch(1, 0)
+        self.preview_grid.setColumnStretch(1, 1)
         self.preview_grid.setRowStretch(0, 1)
 
         primary_video = QVBoxLayout()
@@ -961,9 +609,9 @@ class JointCalibrationWindow(QMainWindow):
         self.primary_video_title = QLabel("")
         self.primary_video_title.setObjectName("previewTitle")
         self.primary_video_title.setAlignment(Qt.AlignCenter)
-        self.primary_video_title.hide()
+        self.primary_video_title.setText("左路 · 未连接")
         primary_video.addWidget(self.primary_video_title)
-        self.video_label = QLabel("等待相机画面")
+        self.video_label = DetectionLabel("等待相机画面")
         self.video_label.setObjectName("cameraViewport")
         self.video_label.setAlignment(Qt.AlignCenter)
         # Ignore pixmap size hints: incoming frames must not grow the layout.
@@ -976,11 +624,11 @@ class JointCalibrationWindow(QMainWindow):
         secondary_video = QVBoxLayout()
         secondary_video.setContentsMargins(0, 0, 0, 0)
         secondary_video.setSpacing(4)
-        self.secondary_video_title = QLabel("")
+        self.secondary_video_title = QLabel("右路 · 未连接")
         self.secondary_video_title.setObjectName("previewTitle")
         self.secondary_video_title.setAlignment(Qt.AlignCenter)
         secondary_video.addWidget(self.secondary_video_title)
-        self.secondary_video_label = QLabel("等待第二台相机画面")
+        self.secondary_video_label = DetectionLabel("等待第二台相机画面")
         self.secondary_video_label.setObjectName("cameraViewport")
         self.secondary_video_label.setAlignment(Qt.AlignCenter)
         self.secondary_video_label.setMinimumWidth(0)
@@ -991,7 +639,6 @@ class JointCalibrationWindow(QMainWindow):
         self.secondary_video_panel.setLayout(secondary_video)
         self.secondary_video_panel.setMinimumSize(0, 0)
         self.secondary_video_panel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.secondary_video_panel.hide()
         self.preview_grid.addWidget(self.secondary_video_panel, 0, 1)
         preview_layout.addLayout(self.preview_grid, 1)
         layout.addWidget(preview_panel, 1)
@@ -1006,11 +653,6 @@ class JointCalibrationWindow(QMainWindow):
             QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.stream_quality_label.setMinimumWidth(0)
         status_layout.addWidget(self.stream_quality_label, 2)
-        self.pose_label = QLabel("位姿显示已关闭")
-        self.pose_label.setObjectName("mutedText")
-        self.pose_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self.pose_label.setMinimumWidth(0)
-        status_layout.addWidget(self.pose_label, 2)
         self.status_label = QLabel("就绪", status_strip)
         configure_readout(self.status_label)
         self.status_label.setSizePolicy(
@@ -1019,6 +661,8 @@ class JointCalibrationWindow(QMainWindow):
         self.status_label.setWordWrap(True)
         # The same status is already visible in the persistent footer and log.
         self.status_label.hide()
+        self.detection_debug = DetectionDebugPanel(self)
+        self.camera_tasks.addTab(self.detection_debug, "目标识别")
         layout.addWidget(self.camera_tasks, 0)
         layout.addWidget(status_strip)
         QTimer.singleShot(0, self._apply_camera_controls_layout)
@@ -1049,9 +693,12 @@ class JointCalibrationWindow(QMainWindow):
         top_layout.addWidget(top_title)
         top_subtitle = QLabel("311 LAB  /  MULTI-SENSOR CALIBRATION")
         top_subtitle.setObjectName("topBarSubtitle")
+        # Let resize reach the compact breakpoint before a wide subtitle
+        # (especially with fallback fonts) can impose a window minimum.
+        top_subtitle.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        top_subtitle.setMinimumWidth(0)
         self.top_subtitle = top_subtitle
-        top_layout.addWidget(top_subtitle)
-        top_layout.addStretch(1)
+        top_layout.addWidget(top_subtitle, 1)
         self.camera_chip = StatusChip("Camera", "待连接", top_bar, "camera")
         self.lidar_chip = StatusChip("LiDAR", "未启动", top_bar, "lidar")
         self.radar_chip = StatusChip("Radar", "未启动", top_bar, "radar")
@@ -1090,10 +737,9 @@ class JointCalibrationWindow(QMainWindow):
         navigation.addWidget(brand_subtitle)
         self.sidebar_subtitle = brand_subtitle
         navigation.addSpacing(12)
-        self.page_buttons = []
-        for index, name in enumerate((
-                "总览", "相机调试", "毫米波雷达", "激光雷达",
-                "FAST-Calib标定")):
+        self.page_buttons = [None] * len(PAGE_LABELS)
+        for index in NAVIGATION_ORDER:
+            name = PAGE_LABELS[index]
             button = QPushButton(name)
             button.setObjectName("navButton")
             button.setCheckable(True)
@@ -1103,7 +749,8 @@ class JointCalibrationWindow(QMainWindow):
             button.setIconSize(QSize(20, 20))
             button.clicked.connect(lambda _checked, page=index: self.show_page(page))
             navigation.addWidget(button)
-            self.page_buttons.append(button)
+            button.setProperty("pageIndex", index)
+            self.page_buttons[index] = button
         navigation.addStretch(1)
         system_label = QLabel("SYSTEM  /  v1.0")
         system_label.setObjectName("mutedText")
@@ -1151,12 +798,25 @@ class JointCalibrationWindow(QMainWindow):
         self.radar_page.session_label.setToolTip(str(radar_points_path))
         self.radar_page.session_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.pages.addWidget(_page_scroll_container(self.radar_page))
-        self.lidar_page = LidarPage(self, log_bus=self.log_bus)
-        self.pages.addWidget(_page_scroll_container(self.lidar_page))
-        self.cam_lidar_page = Cam1At128pCalibPage(
+        self.lidar_page = PerceptionLidarPage(self, log_bus=self.log_bus, fixed_model="AT128")
+        self.qt_lidar_page = PerceptionLidarPage(self, log_bus=self.log_bus, fixed_model="QT128")
+        self.lidar_pages = {"AT128": self.lidar_page, "QT128": self.qt_lidar_page}
+        self.lidar_tabs = QTabWidget(self)
+        self.lidar_tabs.setObjectName("lidarDeviceTabs")
+        for model, page in self.lidar_pages.items():
+            self.lidar_tabs.addTab(page, model)
+        self.pages.addWidget(_page_scroll_container(self.lidar_tabs))
+        self.cam_lidar_page = IntegratedCalibrationPage(
             self, log_bus=self.log_bus,
-            initial_session=args.cam1_at128p_session)
+            initial_session=getattr(args, "integrated_session", None))
         self.pages.addWidget(_page_scroll_container(self.cam_lidar_page))
+        if getattr(args, 'integrated_session', None):
+            try:
+                for page in self.lidar_pages.values():
+                    page.configure_fusion(args.integrated_session, self.overview_page._perception_runtime)
+            except (ValueError, OSError, RuntimeError) as exc:
+                for page in self.lidar_pages.values():
+                    page.fusion_state.setText('测距点云配置失败：' + str(exc))
         content_layout.addWidget(self.pages, 1)
         self.shared_log_panel = SharedLogPanel(self.log_bus, content)
         content_layout.addWidget(self.shared_log_panel, 0)
@@ -1182,13 +842,14 @@ class JointCalibrationWindow(QMainWindow):
 
         self.overview_page.page_requested.connect(self.show_page)
         self.overview_page.camera_connection_requested.connect(self.toggle_overview_camera)
+        self.overview_page.camera_refresh_requested.connect(self.refresh_cameras)
         self.overview_page.sensors_toggle_requested.connect(self.toggle_all_sensors)
-        self.lidar_page.controller.status.connect(self.on_lidar_status)
-        self.lidar_page.controller.active_changed.connect(
-            lambda _active: self.update_sensor_statuses())
-        self.lidar_page.presentation_changed.connect(self.update_sensor_statuses)
+        for page in self.lidar_pages.values():
+            page.controller.status.connect(self.on_lidar_status)
+            page.controller.active_changed.connect(lambda _active: self.update_sensor_statuses())
+            page.presentation_changed.connect(self.update_sensor_statuses)
+        self.lidar_tabs.currentChanged.connect(lambda _index: self.update_sensor_statuses())
         self.cam_lidar_page.status.connect(self.set_status)
-        self.cam_lidar_page.camera_frame.connect(self.overview_page.set_camera_frame)
         self.cam_lidar_page.devices_enumerated.connect(self.set_camera_devices)
         self.cam_lidar_page.active_changed.connect(
             lambda _active: self.update_sensor_statuses())
@@ -1196,6 +857,8 @@ class JointCalibrationWindow(QMainWindow):
 
         self.radar_page.connect_button.clicked.connect(self.toggle_radar)
         self.radar_page.reacquire_button.clicked.connect(self.reacquire_radar_target)
+        self.radar_page.filter_controls.apply_requested.connect(self.reacquire_radar_target)
+        self.radar_page.filter_controls.read_requested.connect(self.read_radar_parameters)
         self.radar_page.choose_session_button.clicked.connect(self.choose_radar_points_file)
         self.radar_page.record_button.clicked.connect(self.record_radar_point)
         self.radar_page.delete_button.clicked.connect(self.delete_radar_point)
@@ -1204,7 +867,13 @@ class JointCalibrationWindow(QMainWindow):
         self.radar_page.table.itemChanged.connect(self.radar_table_item_changed)
         self.radar_page.solve_button.clicked.connect(self.solve_radar_extrinsic)
         self.load_radar_points()
+        if self.cam_lidar_page.session:
+            for camera, ref in self.cam_lidar_page.session.data["intrinsics"].items():
+                self.camera_intrinsics_paths[self.cam_lidar_page.session.data["cameras"][camera]] = self.cam_lidar_page.session.resolve(ref)
         self.show_page(PAGE_OVERVIEW)
+
+        for combo in (self.camera_combo, self.secondary_camera_combo):
+            combo.currentIndexChanged.connect(self.update_controls)
 
         if args.output_dir:
             self.set_output_dir(args.output_dir)
@@ -1213,11 +882,12 @@ class JointCalibrationWindow(QMainWindow):
         try:
             self.sdk = load_sdk(args.mvs_root)
             check(self.sdk.MvCamera.MV_CC_Initialize(), "initialize MVS")
-            self.refresh_cameras()
+            self.set_status("相机 SDK 已就绪；请点击“刷新设备”发现传感器")
         except (RuntimeError, OSError) as exc:
             self.sdk = None
             self.set_status(f"相机 SDK 不可用：{exc}；仍可从现有照片计算内参")
         if args.serial and self.sdk:
+            self.refresh_cameras()
             index = self.camera_combo.findData(args.serial)
             if index >= 0:
                 self.camera_combo.setCurrentIndex(index)
@@ -1322,8 +992,20 @@ class JointCalibrationWindow(QMainWindow):
 
     def toggle_sidebar(self):
         """Give the current and subsequent pages the released navigation space."""
+        state, geometry = self.windowState(), self.geometry()
         self._sidebar_collapsed_override = not self._sidebar_collapsed
         self._apply_camera_controls_layout()
+        # Navigation changes only the interior layout. Qt/WM must not promote
+        # the window or resize it when children recompute their size hints.
+        def restore_window():
+            if self._closing:
+                return
+            if self.windowState() != state:
+                self.setWindowState(state)
+            if not state & (Qt.WindowMaximized | Qt.WindowFullScreen | Qt.WindowMinimized):
+                if self.geometry() != geometry:
+                    self.setGeometry(geometry)
+        QTimer.singleShot(0, restore_window)
 
     def _apply_camera_controls_layout(self):
         """Adapt chrome without changing device state or frame-driven sizing."""
@@ -1350,8 +1032,7 @@ class JointCalibrationWindow(QMainWindow):
         self.sidebar_toggle_button.setAccessibleName(action)
         for label in (self.sidebar_brand, self.sidebar_subtitle, self.sidebar_footer):
             label.setVisible(not compact)
-        for button, name in zip(self.page_buttons, (
-                "总览", "相机调试", "毫米波雷达", "激光雷达", "FAST-Calib标定")):
+        for button, name in zip(self.page_buttons, PAGE_LABELS):
             button.setText("" if compact else name)
         self.top_subtitle.setText(
             "311 LAB  /  MULTI-SENSOR CALIBRATION" if logical_width >= 1300
@@ -1363,27 +1044,31 @@ class JointCalibrationWindow(QMainWindow):
         # matters on 1280/1366 workstations and on high-DPI laptops where the
         # available *logical* width is smaller than the panel's pixel width.
         narrow_chrome = logical_width < 900
+        # The brand bar also needs vertical room on short desktops, even
+        # when the navigation remains expanded at 1000 logical pixels.
+        compact_height = narrow_chrome or self.height() < 760
         self.top_layout.setContentsMargins(
             8 if narrow_chrome else 16,
-            5 if narrow_chrome else 7,
+            5 if compact_height else 7,
             8 if narrow_chrome else 16,
-            5 if narrow_chrome else 7)
+            5 if compact_height else 7)
         self.top_layout.setSpacing(8 if narrow_chrome else 14)
         for chip in (self.camera_chip, self.lidar_chip, self.radar_chip):
             chip.setMinimumWidth(92 if narrow_chrome else 104)
         self.bottom_layout.setContentsMargins(
             10 if narrow_chrome else 20,
-            5 if narrow_chrome else 6,
+            5 if compact_height else 6,
             10 if narrow_chrome else 20,
-            5 if narrow_chrome else 6)
+            5 if compact_height else 6)
         # The page header repeats the persistent top-bar state.  On the
         # smallest supported desktop widths the page title gets priority.
         self.system_status.setVisible(logical_width >= 720)
         self.content_layout.setContentsMargins(
             8 if narrow_chrome else 16,
-            8 if narrow_chrome else 12,
+            8 if compact_height else 12,
             8 if narrow_chrome else 16,
-            8 if narrow_chrome else 12)
+            8 if compact_height else 12)
+        self.content_layout.setSpacing(6 if compact_height else 10)
         if sidebar_width_changed:
             # Sidebar resizing changes the page viewport without a main-window
             # resize event. Re-evaluate camera breakpoints after Qt lays it out.
@@ -1441,7 +1126,7 @@ class JointCalibrationWindow(QMainWindow):
         camera_serials = self.overview_page._connected_serials()
         if camera_serials:
             camera_value, camera_detail, camera_state = (
-                "已连接", f"已连接 {len(camera_serials)} 台相机；实时帧状态见六路预览", "online")
+                "已连接", f"已连接 {len(camera_serials)} 台相机；实时帧状态见十路预览", "online")
         elif self.preview_workers or self._stopping_preview_workers:
             camera_value, camera_detail, camera_state = (
                 "连接处理中", "相机正在连接或断开，请稍候", "warning")
@@ -1493,7 +1178,7 @@ class JointCalibrationWindow(QMainWindow):
         # Running a worker is not proof of receiving data. Follow the same
         # stream presentation as the page, including first-frame wait, errors,
         # FAST-Calib ownership and playback (which must not masquerade as live).
-        lidar = self.lidar_page
+        lidar = self.lidar_tabs.currentWidget()
         fast = self.cam_lidar_page
         source, view, detail = "LIVE", lidar.view, lidar.state.toolTip()
         if lidar._playback_active:
@@ -1512,7 +1197,17 @@ class JointCalibrationWindow(QMainWindow):
             lidar_value = "回放中" if stream_state == "online" else "回放等待"
         elif source == "FAST-Calib" and stream_state == "online":
             lidar_value = "标定预览"
-        lidar_detail = f"{source} · {detail or lidar_value}"
+        model = (fast.lidar_model or fast.laser_selection()[1]) if source == "FAST-Calib" else lidar.selected_model
+        lidar_detail = f"{model} · {source} · {detail or lidar_value}"
+        dual = self.lidar_pages
+        if (self._all_sensors_requested or any(p.controller.active for p in dual.values())) and source == "LIVE":
+            states = {m: p.view.stream_state for m, p in dual.items()}
+            online = sum(state == "online" for state in states.values())
+            lidar_value = "双雷达在线" if online == len(dual) else f"{online}/{len(dual)} 在线"
+            lidar_state = ("online" if online == len(dual) else
+                           "warning" if online or any(p.controller.active for p in dual.values()) else "error")
+            names = {"online": "在线", "waiting": "等待数据", "stale": "数据中断", "error": "采集异常", "offline": "未启动"}
+            lidar_detail = "；".join(f"{m} · {names.get(state, state)} · {dual[m].state.toolTip()}" for m, state in states.items())
         self.lidar_chip.set_state(lidar_value, lidar_state)
         self.lidar_chip.setToolTip(lidar_detail)
         self.overview_page.set_sensor_state(
@@ -1535,16 +1230,22 @@ class JointCalibrationWindow(QMainWindow):
 
     def show_page(self, index):
         self.pages.setCurrentIndex(index)
+        if index == PAGE_CAMERA:
+            self._current_snapshot = self._secondary_snapshot = None
+            if self.sdk is not None and not self.cameras and not self._camera_discovery_attempted:
+                self.request_camera_discovery()
+        elif index == PAGE_CAM_LIDAR:
+            self.cam_lidar_page.request_lidar_discovery()
         QTimer.singleShot(0, self._apply_camera_controls_layout)
         titles = (
-            "系统总览", "相机标定与采集", "ARS548 毫米波雷达",
-            "激光雷达", "FAST-Calib标定")
+            "系统总览", "相机调试与采集", "ARS548 毫米波雷达",
+            "激光雷达", "联合标定")
         subtitles = (
-            "六路相机同屏预览 · 双击画面进入相机工作台",
-            "海康相机连接、图像采集、内参与双目外参标定",
+            "十路相机同屏预览 · 双击画面进入相机工作台",
+            "左右相机预览、目标识别参数与普通图片采集；标定请进入联合标定",
             "角反检测、参考点管理与雷达到联合坐标系外参求解",
-            "禾赛 AT128 点云采集、预览与设备端进程控制",
-            "所选相机实时画面、AT128P 点云观测、ROI 检查和 FAST-Calib 外参求解",
+            "禾赛 AT128 / QT128 点云采集、预览与设备端进程控制",
+            "十相机内参、相机间外参、AT128/QT128联合标定、验证与导出",
         )
         self.page_title.setText(titles[index])
         self.page_subtitle.setText(subtitles[index])
@@ -1557,6 +1258,11 @@ class JointCalibrationWindow(QMainWindow):
             widget.update()
         for page, button in enumerate(self.page_buttons):
             button.setChecked(page == index)
+
+    def open_detection_debug(self):
+        self.show_page(PAGE_CAMERA)
+        self.camera_tasks.setCurrentWidget(self.detection_debug)
+        self.detection_debug.load_values()
 
     def choose_radar_points_file(self):
         current = self.args.radar_points.expanduser().resolve()
@@ -1593,42 +1299,69 @@ class JointCalibrationWindow(QMainWindow):
         else:
             self.start_radar()
 
+    def _radar_start_failed(self, message):
+        """Keep startup failures visible on the page even with logs collapsed."""
+        self.radar_page.connect_button.setEnabled(True)
+        self.radar_page.connect_button.setText("启动雷达驱动")
+        self.radar_page.values.setText("启动失败：" + message)
+        self.radar_page.values.setToolTip(message)
+        self.radar_page.pointcloud_frame.setText("毫米波驱动未就绪；查看上方启动失败原因")
+        self.set_status(message)
+
     def start_radar(self, auto=False):
         workspace = self.args.radar_workspace.expanduser().resolve()
         setup = workspace / "install" / "setup.bash"
         launcher = workspace / "scripts" / "start_calibration.sh"
+        network_check = workspace / "scripts" / "check_network.sh"
         if not setup.is_file():
-            self.set_status(f"Nebula 工作空间尚未构建：{setup}")
+            self._radar_start_failed(f"Nebula 工作空间尚未构建：{setup}；请先构建当前工程的毫米波驱动")
             return
         if not launcher.is_file():
-            self.set_status(f"雷达启动脚本不存在：{launcher}")
+            self._radar_start_failed(f"雷达启动脚本不存在：{launcher}")
             return
+        if not network_check.is_file():
+            self._radar_start_failed(f"雷达数据检查脚本不存在：{network_check}")
+            return
+        required = (
+            workspace / "install/nebula_continental/lib/nebula_continental/continental_ars548_ros_wrapper_node",
+            workspace / "install/nebula_bev_tools/lib/nebula_bev_tools/corner_reflector_node",
+        )
+        for binary in required:
+            if not binary.is_file() or not os.access(binary, os.X_OK):
+                self._radar_start_failed(f"毫米波驱动构建不完整：{binary}；请重新构建当前工作空间")
+                return
         if self.radar_probe_process is not None:
             return
         self.radar_probe_process = QProcess(self)
         self.radar_probe_process.setProperty("automatic", auto)
         self.radar_probe_process.setProcessChannelMode(QProcess.MergedChannels)
         self.radar_probe_process.finished.connect(self.radar_probe_finished)
-        probe_command = (
-            "for attempt in 1 2 3; do "
-            "ping -c 1 -W 1 10.13.1.113 >/dev/null 2>&1 && exit 0; "
-            "done; exit 1"
-        )
-        self.radar_probe_process.start("/bin/bash", ["-lc", probe_command])
+        self.radar_probe_process.errorOccurred.connect(self.radar_probe_error)
+        self.radar_probe_process.start("/bin/bash", [str(network_check)])
         self.radar_page.connect_button.setEnabled(False)
         self.radar_page.connect_button.setText("检测雷达…")
-        self.radar_page.values.setText("正在检测 ARS548 10.13.1.113…")
+        self.radar_page.values.setText("正在检查 ARS548 真实数据接入…")
+
+    def radar_probe_error(self, error):
+        if error != QProcess.FailedToStart or self.radar_probe_process is None:
+            return
+        process = self.radar_probe_process
+        self.radar_probe_process = None
+        self._radar_start_failed("雷达连通性检查无法启动：" + process.errorString())
+        process.deleteLater()
 
     def radar_probe_finished(self, exit_code, _status):
         process = self.radar_probe_process
         automatic = bool(process.property("automatic")) if process is not None else False
+        output = (bytes(process.readAllStandardOutput()).decode("utf-8", errors="replace").strip()
+                  if process is not None else "")
         self.radar_probe_process = None
+        if process is not None:
+            process.deleteLater()
         self.radar_page.connect_button.setEnabled(True)
         if exit_code != 0:
-            self.radar_page.connect_button.setText("启动雷达驱动")
-            self.radar_page.values.setText("ARS548 未连接；相机功能不受影响")
-            self.set_status("未检测到 ARS548，已跳过毫米波驱动启动"
-                            if automatic else "ARS548 10.13.1.113 不可达，请检查供电与网络")
+            reason = output.splitlines()[-1] if output else "未收到 ARS548 数据，请检查供电与网络"
+            self._radar_start_failed(("自动接入未完成：" if automatic else "") + reason)
             return
         self.launch_radar_stack()
 
@@ -1636,6 +1369,7 @@ class JointCalibrationWindow(QMainWindow):
         workspace = self.args.radar_workspace.expanduser().resolve()
         launcher = workspace / "scripts" / "start_calibration.sh"
         self.radar_driver_process = QProcess(self)
+        self.radar_driver_process.setProcessEnvironment(radar_process_environment(workspace))
         self.radar_stopping = False
         self.radar_driver_process.setProcessChannelMode(QProcess.MergedChannels)
         self.radar_driver_process.readyReadStandardOutput.connect(self.drain_radar_driver_output)
@@ -1643,6 +1377,7 @@ class JointCalibrationWindow(QMainWindow):
         self.radar_driver_process.errorOccurred.connect(self.radar_driver_error)
         self.radar_driver_process.start("setsid", [str(launcher)])
         self.radar_page.connect_button.setText("停止雷达驱动")
+        self.radar_page.values.setToolTip("")
         self.radar_page.values.setText("正在启动 Nebula 与角反检测…")
         self.set_status("已检测到 ARS548，正在启动毫米波驱动")
         QTimer.singleShot(1500, self.start_radar_bridge)
@@ -1659,6 +1394,7 @@ class JointCalibrationWindow(QMainWindow):
             "exec /usr/bin/python3 -m calibration_system.radar.marker_stream"
         )
         self.radar_process = QProcess(self)
+        self.radar_process.setProcessEnvironment(radar_process_environment(workspace))
         self.radar_process.readyReadStandardOutput.connect(self.read_radar_output)
         self.radar_process.readyReadStandardError.connect(self.read_radar_error)
         self.radar_process.finished.connect(self.radar_finished)
@@ -1678,6 +1414,7 @@ class JointCalibrationWindow(QMainWindow):
         self.radar_pointcloud_buffer = ""
         self.radar_pointcloud_received = False
         self.radar_pointcloud_process = QProcess(self)
+        self.radar_pointcloud_process.setProcessEnvironment(radar_process_environment(workspace))
         self.radar_pointcloud_process.readyReadStandardOutput.connect(
             self.read_radar_pointcloud_output)
         self.radar_pointcloud_process.readyReadStandardError.connect(
@@ -1693,6 +1430,8 @@ class JointCalibrationWindow(QMainWindow):
         self.set_status(
             "正在连接 /radar/calibration/corner_reflector 和 "
             f"{pointcloud_topic or '/detection_points'}")
+        self.radar_page.filter_controls.invalidate()
+        self.read_radar_parameters()
 
     def drain_radar_driver_output(self):
         if self.radar_driver_process is not None:
@@ -1704,68 +1443,143 @@ class JointCalibrationWindow(QMainWindow):
 
     def radar_driver_finished(self, exit_code, status):
         self.drain_radar_driver_output()
+        self.cancel_radar_parameter_request()
         self.radar_driver_process = None
         for process in (self.radar_process, self.radar_pointcloud_process):
             if process is not None and process.state() != QProcess.NotRunning:
                 process.terminate()
         if exit_code != 0 and not self.radar_stopping:
             reason = "进程崩溃" if status == QProcess.CrashExit else f"退出码 {exit_code}"
-            self.set_status(f"毫米波驱动异常退出：{reason}；详情见日志")
+            self._radar_start_failed(f"毫米波驱动异常退出：{reason}；详情见运行日志")
+        else:
+            self.radar_page.values.setText("毫米波驱动已停止")
         self.radar_page.connect_button.setText("启动雷达驱动")
         self.update_sensor_statuses()
 
     def radar_driver_error(self, _error):
         if self.radar_driver_process is not None:
-            self.set_status(f"毫米波驱动启动失败：{self.radar_driver_process.errorString()}")
+            self._radar_start_failed("毫米波驱动启动失败：" + self.radar_driver_process.errorString())
 
     def reacquire_radar_target(self):
-        setup = self.args.radar_workspace.expanduser().resolve() / "install" / "setup.bash"
-        if not setup.is_file():
-            self.set_status(f"Nebula 工作空间尚未构建：{setup}")
+        controls = self.radar_page.filter_controls
+        if not controls.ready:
+            self.set_status("请先读取角反节点的当前参数")
             return
+        try:
+            values = controls.values()
+        except ValueError as exc:
+            controls.status.setText(str(exc))
+            return
+        self.start_radar_parameter_request("apply", values)
+
+    def read_radar_parameters(self):
+        self.start_radar_parameter_request("read")
+
+    def clear_radar_target_samples(self):
         self.radar_samples.clear()
         self.radar_detection = None
+        self.radar_buffer = ""
+        if self.radar_process is not None:
+            self.radar_process.readAllStandardOutput()
         self.radar_page.view.set_detection(None)
         self.radar_page.range_panel.set_detection(None)
         self.radar_page.range_panel.set_history([])
         self.radar_page.record_button.setEnabled(False)
-        self.radar_page.values.setText("正在重新捕获角反并积累稳定帧…")
-        expected = self.radar_page.expected_range.value()
-        tolerance = self.radar_page.range_tolerance.value()
+
+    def start_radar_parameter_request(self, operation, values=None):
+        if self.radar_reacquire_process is not None:
+            return
+        setup = self.args.radar_workspace.expanduser().resolve() / "install" / "setup.bash"
+        if not setup.is_file():
+            self.set_status(f"Nebula 工作空间尚未构建：{setup}")
+            return
+        if operation == "apply":
+            self.clear_radar_target_samples()
+            self.radar_page.values.setText("正在应用角反参数…")
         command = (
             "source /opt/ros/humble/setup.bash && "
             f"source {shlex.quote(str(setup))} && "
-            "ros2 param set /corner_reflector_detector range_min_m 0.2 && "
-            "ros2 param set /corner_reflector_detector range_max_m 20.0 && "
-            f"ros2 param set /corner_reflector_detector expected_range_m {expected:.3f} && "
-            f"ros2 param set /corner_reflector_detector expected_range_tolerance_m {tolerance:.3f} && "
-            "ros2 param set /corner_reflector_detector min_ppv_percent 50.0 && "
-            "ros2 service call /radar/calibration/reacquire std_srvs/srv/Trigger '{}'"
+            "exec /usr/bin/python3 -m calibration_system.radar.parameter_client "
+            f"{operation} --values {shlex.quote(json.dumps(values))} "
+            f"--settings-file {shlex.quote(str(filter_settings_path(self.args.radar_workspace)))}"
         )
         process = QProcess(self)
+        process.setProperty("operation", operation)
+        process.setProcessEnvironment(radar_process_environment(self.args.radar_workspace))
         self.radar_reacquire_process = process
         process.setProcessChannelMode(QProcess.MergedChannels)
-        process.finished.connect(self.radar_reacquire_finished)
+        process.finished.connect(lambda code, status: self.radar_reacquire_finished(process, code, status))
+        process.errorOccurred.connect(
+            lambda error: self.radar_reacquire_finished(process, -1, QProcess.CrashExit)
+            if error == QProcess.FailedToStart else None)
+        watchdog = QTimer(process)
+        watchdog.setSingleShot(True)
+        watchdog.timeout.connect(process.kill)
+        process.finished.connect(watchdog.stop)
+        controls = self.radar_page.filter_controls
+        controls.set_busy(True)
+        controls.status.setText("正在读取…" if operation == "read" else "正在应用并回读…")
+        self.radar_page.reacquire_button.setEnabled(False)
         process.start("/bin/bash", ["-lc", command])
-        hint = ("自动选择" if expected <= 0.0
-                else f"优先 {expected:.1f}±{tolerance:.1f} m")
-        self.set_status(
-            f"已清空旧样本，正在{hint}重新捕获角反")
+        watchdog.start(12000)
 
-    def radar_reacquire_finished(self, exit_code, _status):
-        if self.radar_reacquire_process is not None:
-            output = bytes(self.radar_reacquire_process.readAllStandardOutput()).decode(
-                "utf-8", errors="replace").strip()
-            if output:
-                self.log_bus.append(output, LogSource.RADAR)
+    def radar_reacquire_finished(self, process, exit_code, _status):
+        if process is not self.radar_reacquire_process:
+            process.deleteLater()
+            return
+        output = bytes(process.readAllStandardOutput()).decode("utf-8", errors="replace").strip()
+        operation = process.property("operation")
         self.radar_reacquire_process = None
-        if exit_code == 0:
-            self.set_status("角反已重新捕获；请等待至少30帧后再采集稳定均值")
-        else:
-            self.set_status("重新捕获失败；请确认角反节点和服务正在运行")
+        process.deleteLater()
+        controls = self.radar_page.filter_controls
+        result = {}
+        for line in output.splitlines():
+            try:
+                value = json.loads(line)
+                if isinstance(value, dict):
+                    result = value
+            except json.JSONDecodeError:
+                continue
+        try:
+            if "parameters" in result:
+                controls.set_values(result["parameters"])
+                self.radar_page._update_range_targets(controls.applied)
+            if exit_code != 0 or not result.get("ok"):
+                raise ValueError(result.get("error") or "参数操作失败或超时，请读取节点参数核对")
+            if "parameters" not in result:
+                raise ValueError("节点未返回参数，请重新读取")
+            text = "已读取节点参数"
+            if operation == "apply":
+                if not result.get("saved"):
+                    raise ValueError("参数已应用但未确认保存；重启前请重新应用并核对")
+                text = "参数已应用并保存；等待新候选"
+        except ValueError as exc:
+            text = str(exc)
+            self.log_bus.append(output or text, LogSource.RADAR, LogLevel.WARNING)
+        if operation == "apply":
+            self.clear_radar_target_samples()
+            self.radar_page.values.setText("等待新候选；稳定后再采集均值")
+        controls.set_busy(False)
+        controls.status.setText(text)
+        self.radar_page.reacquire_button.setEnabled(controls.ready)
+        self.set_status(text)
+
+    def cancel_radar_parameter_request(self):
+        process = self.radar_reacquire_process
+        self.radar_reacquire_process = None
+        if process is not None:
+            if process.state() != QProcess.NotRunning:
+                process.terminate()
+                if not process.waitForFinished(500):
+                    process.kill()
+                    process.waitForFinished(500)
+            process.deleteLater()
+        self.radar_page.filter_controls.invalidate()
+        self.radar_page.reacquire_button.setEnabled(False)
 
     def stop_radar(self):
         self.radar_stopping = True
+        self.cancel_radar_parameter_request()
         for process in (self.radar_probe_process, self.radar_process,
                         self.radar_pointcloud_process):
             if process is not None and process.state() != QProcess.NotRunning:
@@ -1798,6 +1612,7 @@ class JointCalibrationWindow(QMainWindow):
         self.radar_page.range_panel.set_detection(None)
         self.radar_page.range_panel.set_history([])
         self.radar_page.pointcloud_view.set_points([])
+        self.radar_page._pointcloud_meta = None
         self.radar_page.pointcloud_view.set_stream_state("offline")
         self.radar_page.pointcloud_frame.setText("等待消息坐标系")
         self.radar_page.values.setText("尚未连接 /radar/calibration/corner_reflector")
@@ -1811,6 +1626,10 @@ class JointCalibrationWindow(QMainWindow):
             return
         chunk = bytes(self.radar_process.readAllStandardOutput()).decode(
             "utf-8", errors="replace")
+        if (self.radar_reacquire_process is not None and
+                self.radar_reacquire_process.property("operation") == "apply"):
+            self.radar_buffer = ""
+            return
         self.radar_buffer += chunk
         lines = self.radar_buffer.split("\n")
         self.radar_buffer = lines.pop()
@@ -1822,10 +1641,14 @@ class JointCalibrationWindow(QMainWindow):
             if not isinstance(data, dict) or "detected" not in data:
                 continue
             first_detection = self.radar_detection is None and bool(data["detected"])
+            if data["detected"] and "track_id" in data:
+                previous = self.radar_detection or {}
+                if (data.get("mode"), data["track_id"]) != (previous.get("mode"), previous.get("track_id")):
+                    self.radar_samples.clear()
             self.radar_detection = data if data["detected"] else None
             if data["detected"]:
                 if first_detection:
-                    self.set_status("ARS548 驱动已启动，角反数据正常")
+                    self.set_status("ARS548 角反候选已捕获，请核对实物位置")
                 self.radar_samples.append(data)
             self.radar_page.view.set_detection(data)
             self.radar_page.range_panel.set_detection(data)
@@ -1871,13 +1694,7 @@ class JointCalibrationWindow(QMainWindow):
             if not isinstance(data, dict) or not isinstance(data.get("points"), list):
                 continue
             self.radar_pointcloud_received = True
-            frame_id = data.get("frame_id") or "continental"
-            points = data.get("points") or []
-            self.radar_page.pointcloud_view.set_source_label("RADAR", frame_id)
-            self.radar_page.pointcloud_view.set_points(points)
-            self.radar_page.pointcloud_view.set_stream_state("online")
-            self.radar_page.pointcloud_frame.setText(
-                f"{frame_id} · {len(points):,} 预览点")
+            self.radar_page.set_pointcloud_payload(data)
             self.update_sensor_statuses()
 
     def read_radar_pointcloud_error(self):
@@ -2230,63 +2047,110 @@ class JointCalibrationWindow(QMainWindow):
         (folder / "radar_extrinsic_latest.yaml").write_text(yaml_text, encoding="utf-8")
 
     def update_controls(self):
-        connected = self.camera is not None
-        self.connect_button.setText("断开相机" if connected else "连接相机")
-        self.connect_button.setEnabled(connected or (self.camera_combo.count() > 0 and
-                                        len(self.connected_camera_serials()) < MAX_CAMERA_STREAMS))
-        self.refresh_button.setEnabled(self.sdk is not None)
-        self.camera_combo.setEnabled(not connected)
-        dual_expected = self.pair_toggle.isChecked() and len(unique_camera_serials(self.cameras)) >= 2
-        self.save_button.setEnabled(connected and self.output_dir is not None and
-                                    (not dual_expected or self.secondary_camera is not None))
-        self.gain_slider.setEnabled(connected)
-        self.gain_spin.setEnabled(connected)
-        self.apply_gain_button.setEnabled(connected)
-        self.find_intrinsics_button.setEnabled(connected)
-        self.pose_toggle.setEnabled(connected and self.intrinsics is not None)
-        if not connected or self.intrinsics is None:
-            self.pose_toggle.setChecked(False)
-        busy = self.calibration_process is not None and self.calibration_process.state() != QProcess.NotRunning
-        self.calibrate_button.setEnabled(self.output_dir is not None and not busy)
+        serials = self.connected_camera_serials()
+        for worker, combo, connect, save, pending in (
+                (self.camera, self.camera_combo, self.connect_button, self.save_button, self._pending_primary_serial),
+                (self.secondary_camera, self.secondary_camera_combo, self.secondary_connect_button,
+                 self.secondary_save_button, self._pending_secondary_serial)):
+            serial = combo.currentData()
+            connected = worker is not None
+            connect.setText("断开相机" if connected else "连接相机")
+            available = serial in self.preview_workers or (serial not in serials and self.camera_capacity_available(serial))
+            connect.setEnabled(pending is None and (connected or (self.sdk is not None and bool(serial) and available)))
+            combo.setEnabled(not connected and pending is None)
+            save.setEnabled(connected and bool(worker.active) and self.output_dir is not None)
+        self.refresh_button.setEnabled(self.sdk is not None and self._camera_discovery is None)
+        for control in (self.gain_slider, self.gain_spin, self.apply_gain_button):
+            control.setEnabled(self.camera is not None and bool(self.camera.active))
+        for control in (self.secondary_gain_slider, self.secondary_gain_spin, self.secondary_apply_gain_button):
+            control.setEnabled(self.secondary_camera is not None and bool(self.secondary_camera.active))
+        self.update_debug_titles()
         self.update_sensor_statuses()
 
-    def set_camera_devices(self, cameras):
-        """Use the latest successful enumeration, including FAST-Calib refreshes.
-
-        Replace, do not merge snapshots: a disappeared camera must not be
-        resurrected by an older page's cache. Open owners retain their identity.
-        """
-        current_serial = self.selected["serial"] if self.selected else self.camera_combo.currentData()
-        self.cameras = list(cameras)
+    def set_camera_devices(self, cameras, *, start_unbound=True):
+        current = [self.selected["serial"] if self.selected else self.camera_combo.currentData(),
+                   self.secondary_selected["serial"] if self.secondary_selected else self.secondary_camera_combo.currentData()]
+        cameras = list(cameras)
+        positions = resolve_positions(cameras, CAMERA_POSITIONS)
+        CAMERA_POSITIONS.update(positions)
+        self.overview_page.set_camera_positions({s:position_number(s,positions) for s in positions})
+        self.cameras = sorted(cameras,key=lambda d:(position_number(d["serial"],CAMERA_POSITIONS),d["serial"]))
         self.camera_enumeration_error = ""
-        self.camera_combo.clear()
-        seen = set()
-        for entry in self.cameras:
-            if entry["serial"] in seen:
-                continue
-            seen.add(entry["serial"])
-            self.camera_combo.addItem(f"{entry['model']}  {entry['serial']}  {entry['ip']}", entry["serial"])
-        if current_serial:
-            index = self.camera_combo.findData(current_serial)
-            if index >= 0:
-                self.camera_combo.setCurrentIndex(index)
+        self.cam_lidar_page.devices=list(self.cameras)
+        self.cam_lidar_page.devices_refreshed=True
+        entries = {d["serial"]:d for d in self.cameras}
+        for worker, selection in ((self.camera,self.selected),(self.secondary_camera,self.secondary_selected)):
+            if worker is not None and selection:
+                entries.setdefault(selection["serial"],selection)
+        for lane, combo in enumerate((self.camera_combo,self.secondary_camera_combo)):
+            combo.clear()
+            for serial, entry in entries.items():
+                name = CAMERA_POSITIONS.get(serial,entry["model"])
+                combo.addItem(name,serial)
+                combo.setItemData(combo.count()-1,
+                    f"{entry['model']} · {serial} · {entry.get('ip','未发现IP')}",Qt.ToolTipRole)
+            index = combo.findData(current[lane]) if current[lane] else -1
+            if index < 0 and lane == 1:
+                index = next((i for i in range(combo.count()) if combo.itemData(i)!=self.camera_combo.currentData()),0)
+            if index >= 0: combo.setCurrentIndex(index)
+            combo.setToolTip(str(combo.currentData(Qt.ToolTipRole) or ""))
         self.update_controls()
+        if start_unbound:
+            self._sync_unbound_previews()
 
-    def refresh_cameras(self):
+    def refresh_cameras(self, _checked=False):
+        if self._camera_discovery is not None:
+            self.set_status("正在刷新相机设备，请稍候")
+            return
         if self.sdk is None:
             return
         try:
             self.set_camera_devices(enumerate_cameras(self.sdk))
-            seen = unique_camera_serials(self.cameras)
-            self.set_status(f"发现 {len(seen)} 台相机")
-            if self.camera is not None and self.pair_toggle.isChecked() and self.secondary_camera is None:
-                self.enable_dual_preview()
-        except (RuntimeError, OSError) as exc:
+            self.set_status(f"发现 {len(unique_camera_serials(self.cameras))} 台相机")
+        except (RuntimeError,OSError) as exc:
             self.cameras = []
             self.camera_combo.clear()
+            self.secondary_camera_combo.clear()
             self.camera_enumeration_error = str(exc)
             self.set_status(f"枚举相机失败：{exc}")
         self.update_controls()
+
+    def request_camera_discovery(self, _checked=False):
+        if self.sdk is None:
+            self.set_status("相机SDK不可用，请检查SDK安装；无需启动总览")
+            return
+        if self._closing or self._camera_discovery is not None:
+            return
+        self._camera_discovery_attempted = True
+        task = CameraDiscoveryTask(self.sdk, enumerate_cameras, self)
+        self._camera_discovery = task
+        self.refresh_button.setEnabled(False)
+        self.set_status("正在刷新相机设备，不会打开相机或启动雷达")
+        task.finished.connect(self._camera_discovery_finished)
+        task.start()
+
+    def _camera_discovery_finished(self):
+        task, self._camera_discovery = self._camera_discovery, None
+        if task is None:
+            return
+        try:
+            if not self._closing:
+                if task.error:
+                    self.cameras = []
+                    self.camera_combo.clear()
+                    self.secondary_camera_combo.clear()
+                    self.camera_enumeration_error = task.error
+                    self.set_status(f"枚举相机失败：{task.error}；可点击顶部刷新重试")
+                else:
+                    self.set_camera_devices(task.devices, start_unbound=False)
+                    self.set_status(f"发现 {len(unique_camera_serials(self.cameras))} 台相机；可分别选择和连接")
+                self.update_controls()
+                if self._start_all_after_discovery:
+                    self._start_all_after_discovery = False
+                    if not task.error:
+                        QTimer.singleShot(0, self.toggle_all_sensors)
+        finally:
+            task.deleteLater()
 
     def _radar_is_running(self):
         return any(process is not None and process.state() != QProcess.NotRunning
@@ -2296,9 +2160,10 @@ class JointCalibrationWindow(QMainWindow):
     def refresh_sensor_toggle(self):
         cameras = self.connected_camera_serials()
         targets = set(unique_camera_serials(self.cameras)[:MAX_CAMERA_STREAMS])
-        lidar = self.lidar_page.controller.active or self.cam_lidar_page.lidar_controller.active
+        lidar = all(page.controller.active for page in self.lidar_pages.values())
+        any_lidar = any(page.controller.active for page in self.lidar_pages.values()) or self.cam_lidar_page.lidar_controller.active
         radar = self._radar_is_running()
-        if not cameras and not lidar and not radar and not self._sensor_start_queue:
+        if not cameras and not any_lidar and not radar and not self._sensor_start_queue:
             self._all_sensors_requested = False
         enabled = self._all_sensors_requested or (
             bool(targets) and targets <= cameras and lidar and radar)
@@ -2306,36 +2171,51 @@ class JointCalibrationWindow(QMainWindow):
         button.setText("一键断开" if enabled else "一键启用")
         button.setProperty("disconnectSensors", enabled)
         button.setIcon(self.style().standardIcon(QStyle.SP_MediaStop if enabled else QStyle.SP_MediaPlay))
-        button.setToolTip("断开全部传感器" if enabled else "启用六路相机、AT128 和 ARS548")
+        button.setToolTip("断开全部传感器" if enabled else
+                          "启用全部已绑定相机、AT128、QT128 和 ARS548")
         button.setEnabled(not self._stopping_preview_workers and
-                          not self.lidar_page.controller.stopping and
+                          not self.cam_lidar_page.stopping_cameras and
+                          not any(page.controller.stopping for page in self.lidar_pages.values()) and
                           not self.cam_lidar_page.lidar_controller.stopping)
 
     def toggle_all_sensors(self):
+        if self._camera_discovery is not None:
+            self._start_all_after_discovery = True
+            self.set_status("等待相机设备刷新完成后启动传感器")
+            return
+        if self.cam_lidar_page.has_running_processes():
+            self.set_status("联合标定任务运行中，请先停止任务再一键切换设备")
+            return
         self.refresh_sensor_toggle()
         if self.overview_page.header.sensors_button.property("disconnectSensors"):
             self._sensor_start_timer.stop()
             self._sensor_start_queue.clear()
             self._all_sensors_requested = False
+            self._unbound_preview_paused = getattr(self, "_unbound_preview_paused", set()) | {
+                serial for serial in self.connected_camera_serials() if serial not in CAMERA_POSITIONS}
             for serial in list(self.preview_workers):
                 self.stop_preview_camera(serial)
-            self._clear_pair_capture()
             self.disconnect_camera()
             self.cam_lidar_page.disconnect_camera()
             self.cam_lidar_page.stop_preview()
             self.cam_lidar_page.lidar_controller.stop()
-            self.lidar_page.rosbag.stop_record()
-            self.lidar_page.controller.stop()
+            self.stop_all_lidars()
             self.stop_radar()
             self.set_status("已请求断开全部传感器")
         else:
+            self._unbound_preview_paused = set()
             self.refresh_cameras()
+            serials = unique_camera_serials(self.cameras)
+            unbound = set(sorted(serial for serial in serials if serial not in CAMERA_POSITIONS)
+                          [:MAX_UNBOUND_STREAMS])
             self._sensor_start_queue = deque(
-                serial for serial in unique_camera_serials(self.cameras)[:MAX_CAMERA_STREAMS]
-                if serial not in self.connected_camera_serials())
+                serial for serial in serials
+                if (serial in CAMERA_POSITIONS or serial in unbound)
+                and serial not in self.connected_camera_serials())
             self._all_sensors_requested = True
-            if not (self.lidar_page.controller.active or self.cam_lidar_page.lidar_controller.active):
-                self.lidar_page.start()
+            for page in self.lidar_pages.values():
+                if not page.controller.active:
+                    page.start()
             if not self._radar_is_running():
                 self.start_radar()
             if self._sensor_start_queue:
@@ -2343,13 +2223,23 @@ class JointCalibrationWindow(QMainWindow):
             self.set_status("正在启用全部传感器；各设备状态显示在总览中")
         self.refresh_sensor_toggle()
 
+    def stop_all_lidars(self):
+        """Stop both native channels, including owned full-cloud subscribers."""
+        for page in self.lidar_pages.values():
+            page.rosbag.stop_record()
+            page.stop_playback()
+            page._stop_fusion()
+            page.controller.stop()
+
     def _start_next_sensor_camera(self):
         if not self._sensor_start_queue:
             self._sensor_start_timer.stop()
             return
         serial = self._sensor_start_queue.popleft()
         if serial not in self.connected_camera_serials():
-            self.toggle_overview_camera(serial)
+            # Bulk activation belongs to the overview. Routing through the
+            # per-card toggle assigns the first two devices to debug cameras.
+            self.start_preview_camera(serial)
         if not self._sensor_start_queue:
             self._sensor_start_timer.stop()
         self.refresh_sensor_toggle()
@@ -2358,10 +2248,12 @@ class JointCalibrationWindow(QMainWindow):
         if self.camera is None:
             self.connect_camera()
         else:
-            self.disconnect_camera()
+            self.disconnect_primary_camera()
 
     def connected_camera_serials(self):
-        serials = set(self.preview_workers) | set(self._stopping_preview_workers)
+        serials = (set(self.preview_workers) | set(self._stopping_preview_workers) |
+                   set(self.cam_lidar_page.stopping_cameras) |
+                   {w.serial for w in self.cam_lidar_page.workers.values()})
         for camera, selected in ((self.camera, self.selected),
                                  (self.secondary_camera, self.secondary_selected),
                                  (getattr(self.cam_lidar_page, "camera", None),
@@ -2370,12 +2262,27 @@ class JointCalibrationWindow(QMainWindow):
                 serials.add(selected["serial"])
         return serials
 
+    def camera_capacity_available(self, serial):
+        bound = serial in CAMERA_POSITIONS
+        count = sum((s in CAMERA_POSITIONS) == bound for s in self.connected_camera_serials())
+        return count < (MAX_CAMERA_STREAMS if bound else MAX_UNBOUND_STREAMS)
+
+    def _sync_unbound_previews(self):
+        if self.sdk is None or self._closing:
+            return
+        paused = getattr(self, "_unbound_preview_paused", set())
+        for serial in sorted({d['serial'] for d in self.cameras} - set(CAMERA_POSITIONS))[:MAX_UNBOUND_STREAMS]:
+            if serial not in paused and serial not in self.connected_camera_serials():
+                self.start_preview_camera(serial)
+
     def start_preview_camera(self, serial):
+        if self._closing:
+            return
         if serial in self.connected_camera_serials():
             self.set_status(f"相机 {serial} 已连接或正在关闭")
             return
-        if len(self.connected_camera_serials()) >= MAX_CAMERA_STREAMS:
-            self.set_status("六路相机已连接，请先断开一路")
+        if not self.camera_capacity_available(serial):
+            self.set_status("对应相机预览位置已满，请先断开一路")
             return
         try:
             selected = select_camera(self.cameras, serial)
@@ -2384,9 +2291,6 @@ class JointCalibrationWindow(QMainWindow):
             return
         worker = PreviewCameraWorker(self.sdk, selected, self)
         self.preview_workers[serial] = worker
-        worker.frame_ready.connect(
-            lambda emitted_serial, frame, source=worker:
-            self._on_preview_frame(source, emitted_serial, frame))
         worker.stream_started.connect(
             lambda emitted_serial, source=worker: self._on_preview_started(source, emitted_serial))
         worker.stream_error.connect(
@@ -2397,7 +2301,7 @@ class JointCalibrationWindow(QMainWindow):
         self.set_status(f"正在连接相机 {serial}")
         self.update_controls()
 
-    def stop_preview_camera(self, serial, wait=False):
+    def stop_preview_camera(self, serial):
         worker = self.preview_workers.pop(serial, None)
         if worker is None:
             return True
@@ -2405,16 +2309,7 @@ class JointCalibrationWindow(QMainWindow):
         worker.request_stop()
         self.overview_page.clear_camera_frame(serial)
         self.update_controls()
-        if wait:
-            if not worker.wait(5000):
-                self.set_status(f"相机 {serial} 仍在关闭，请稍后重试")
-                return False
-            self._stopping_preview_workers.pop(serial, None)
         return True
-
-    def _on_preview_frame(self, worker, serial, frame):
-        if self.preview_workers.get(serial) is worker and worker.active:
-            self.overview_page.set_camera_frame(serial, frame)
 
     def _on_preview_started(self, worker, serial):
         if self.preview_workers.get(serial) is worker:
@@ -2423,6 +2318,8 @@ class JointCalibrationWindow(QMainWindow):
 
     def _on_preview_error(self, worker, serial, message):
         if self.preview_workers.get(serial) is worker:
+            if serial not in CAMERA_POSITIONS:
+                self._unbound_preview_paused = getattr(self, "_unbound_preview_paused", set()) | {serial}
             self.set_status(f"相机 {serial} 连接失败：{message}")
 
     def _on_preview_finished(self, worker):
@@ -2434,21 +2331,41 @@ class JointCalibrationWindow(QMainWindow):
         if serial not in self.connected_camera_serials():
             self.overview_page.clear_camera_frame(serial)
         worker.deleteLater()
+        if self._pending_primary_serial == serial:
+            self._pending_primary_serial = None
+            if (self.camera is None and not self._closing and
+                    self.camera_combo.currentData() == serial):
+                self.connect_camera()
+        if self._pending_secondary_serial == serial:
+            self._pending_secondary_serial = None
+            if not self._closing and self.secondary_camera_combo.currentData() == serial:
+                self.enable_dual_preview(serial)
         self.update_controls()
 
     def stop_all_preview_cameras(self):
-        workers = list(self.preview_workers.values()) + list(self._stopping_preview_workers.values())
-        for worker in workers:
+        for serial in list(self.preview_workers):
+            self.stop_preview_camera(serial)
+        for worker in list(self._stopping_preview_workers.values()):
             worker.request_stop()
-        for worker in workers:
-            worker.wait()
-        self.preview_workers.clear()
-        self._stopping_preview_workers.clear()
 
     def toggle_overview_camera(self, serial):
         if not serial:
             return
         calibration = self.cam_lidar_page
+        if serial in calibration.stopping_cameras or any(w.serial == serial for w in calibration.workers.values()):
+            if calibration.has_running_processes():
+                self.set_status("联合标定任务占用中，请在该页停止任务")
+            else:
+                calibration.disconnect_cameras()
+            return
+        if serial not in CAMERA_POSITIONS:
+            paused = getattr(self, "_unbound_preview_paused", set())
+            if serial in self.connected_camera_serials():
+                self._unbound_preview_paused = paused | {serial}
+            else:
+                self._unbound_preview_paused = paused - {serial}
+                self.start_preview_camera(serial)
+                return
         if serial in self.preview_workers:
             self.stop_preview_camera(serial)
             self.set_status(f"正在断开相机 {serial}")
@@ -2459,15 +2376,10 @@ class JointCalibrationWindow(QMainWindow):
             calibration.disconnect_camera()
             self.set_status(f"已断开相机 {serial}")
         elif self.secondary_selected is not None and self.secondary_selected["serial"] == serial:
-            self._clear_pair_capture()
             self.disable_dual_preview()
             self.set_status(f"已断开相机 {serial}")
         elif self.selected is not None and self.selected["serial"] == serial:
-            self._clear_pair_capture()
-            if self.secondary_camera is None:
-                self.disconnect_camera()
-            else:
-                self._disconnect_primary_keep_secondary()
+            self.disconnect_primary_camera()
             self.set_status(f"已断开相机 {serial}")
         elif self.camera is None:
             index = self.camera_combo.findData(serial)
@@ -2477,7 +2389,6 @@ class JointCalibrationWindow(QMainWindow):
             if index < 0:
                 self.set_status(f"未检测到相机 {serial}")
                 return
-            self._clear_pair_capture()
             self.camera_combo.setCurrentIndex(index)
             self.connect_camera()
         elif self.secondary_camera is None:
@@ -2486,346 +2397,219 @@ class JointCalibrationWindow(QMainWindow):
             self.start_preview_camera(serial)
         self.update_controls()
 
-    def _clear_pair_capture(self):
-        self.pair_toggle.blockSignals(True)
-        self.pair_toggle.setChecked(False)
-        self.pair_toggle.blockSignals(False)
-        self.pair_spin.setEnabled(False)
-        self.update_directory_label()
-
-    def _disconnect_primary_keep_secondary(self):
-        # Transfer ownership before closing the old primary via the secondary cleanup.
-        self.timer.stop()
-        for primary, secondary in (
-                ("camera", "secondary_camera"), ("selected", "secondary_selected"),
-                ("trigger_original", "secondary_trigger_original"),
-                ("primary_rate_before_dual", "secondary_rate_before_dual"),
-                ("primary_packet_delay_before_dual", "secondary_packet_delay_before_dual")):
-            old = getattr(self, primary)
-            setattr(self, primary, getattr(self, secondary))
-            setattr(self, secondary, old)
-        self.intrinsics = None
-        self.intrinsics_path = self.camera_intrinsics_paths.get(self.selected["serial"])
-        self.pose_visualization = self.pose_future = None
-        self.disable_dual_preview()
-        self.camera_combo.setCurrentIndex(self.camera_combo.findData(self.selected["serial"]))
-        try:
-            self._refresh_primary_camera_controls()
-        except (RuntimeError, OSError, ValueError, KeyError) as exc:
-            self.set_status(f"相机继续采集，控件更新失败：{exc}")
-        self.timer.start(50)
-        self.update_directory_label()
-        self.update_controls()
-
     def _refresh_primary_camera_controls(self):
-        gain = self.sdk.MVCC_FLOATVALUE()
-        check(self.camera.MV_CC_GetFloatValue("Gain", gain), "read gain")
-        self.gain_min, self.gain_max = float(gain.fMin), float(gain.fMax)
+        self.gain_min,self.gain_max,actual = self.camera.gain()
         self.last_gain_requested = None
         self.setting_gain_slider = True
-        self.gain_slider.setRange(0, max(1, round((self.gain_max - self.gain_min) * 10)))
-        self.gain_spin.setRange(self.gain_min, self.gain_max)
+        self.gain_slider.setRange(0,max(1,round((self.gain_max-self.gain_min)*10)))
+        self.gain_spin.setRange(self.gain_min,self.gain_max)
         self.setting_gain_slider = False
-        self.update_gain_display(float(gain.fCurValue))
-        settings = camera_metadata(self.camera, self.sdk)
-        path = self.camera_intrinsics_paths.get(self.selected["serial"], self.intrinsics_path)
-        self.intrinsics = None
-        self.intrinsics_label.setText("当前相机尚未选择匹配内参")
-        if path:
-            try:
-                self.set_intrinsics(path, self.selected, settings)
-            except (RuntimeError, KeyError, ValueError) as exc:
-                self.set_status(f"当前相机不能使用已选内参：{exc}")
-        if self.intrinsics is None:
-            candidates = find_intrinsics_files(self.selected, settings, self.output_dir)
-            recommended = next((path for path, _ in candidates if "calibration_recommended" in str(path)), None)
-            chosen = recommended or (candidates[0][0] if len(candidates) == 1 else None)
-            if chosen is not None:
-                self.set_intrinsics(chosen, self.selected, settings)
-            elif candidates:
-                self.set_status(f"找到 {len(candidates)} 份内参；点击“查找已有内参”选择")
+        self.update_gain_display(actual)
+
+    def _new_capture_worker(self, selected, preview_fps=None):
+        worker = CameraWorker(self.sdk, selected, self, preview_fps=preview_fps)
+        worker.stream_started.connect(lambda _serial, source=worker: self._on_capture_started(source))
+        worker.stream_error.connect(
+            lambda serial, message, source=worker: self._on_capture_error(source, serial, message))
+        worker.gain_changed.connect(
+            lambda serial, requested, actual, preserve, source=worker:
+            self._on_capture_gain(source, requested, actual, preserve))
+        worker.finished.connect(lambda source=worker: self._on_capture_finished(source))
+        return worker
+
+    def _on_capture_started(self, worker):
+        if not worker.active:
+            return
+        if self.camera is worker:
+            self._refresh_primary_camera_controls()
+        elif self.secondary_camera is worker:
+            self.secondary_gain_min,self.secondary_gain_max,actual = worker.gain()
+            self.setting_secondary_gain = True
+            self.secondary_gain_slider.setRange(0,max(1,round((self.secondary_gain_max-self.secondary_gain_min)*10)))
+            self.secondary_gain_spin.setRange(self.secondary_gain_min,self.secondary_gain_max)
+            self.setting_secondary_gain = False
+            self.update_secondary_gain_display(actual)
+        else:
+            return
+        self.sync_debug_timer()
+        self.set_status(f"已连接 {worker.selected['model']} / {worker.serial}")
+        self.update_controls()
+
+    def _on_capture_error(self, worker, serial, message):
+        if worker in (self.camera, self.secondary_camera) or self._stopping_preview_workers.get(serial) is worker:
+            self.set_status(f"相机 {serial}：{message}")
+
+    def _on_capture_gain(self, worker, requested, actual, preserve):
+        if self.camera is worker:
+            self.update_gain_display(actual, preserve_input=preserve)
+        elif self.secondary_camera is worker:
+            self.update_secondary_gain_display(actual,preserve)
+        else:
+            return
+        if preserve and abs(actual - requested) >= 0.005:
+            self.set_status(f"请求增益 {requested:.2f}，相机实际回读 {actual:.4f}；设备可能使用离散增益档位")
+
+    def _retire_camera(self, worker):
+        if worker is None:
+            return
+        self._stopping_preview_workers[worker.serial] = worker
+        worker.request_stop()
+        self.overview_page.clear_camera_frame(worker.serial)
+
+    def _on_capture_finished(self, worker):
+        if self.camera is worker:
+            self.disconnect_primary_camera()
+        elif self.secondary_camera is worker:
+            self.disable_dual_preview()
+        if self._stopping_preview_workers.get(worker.serial) is worker:
+            self._stopping_preview_workers.pop(worker.serial)
+        if worker.serial not in self.connected_camera_serials():
+            self.overview_page.clear_camera_frame(worker.serial)
+        worker.deleteLater()
+        self.update_controls()
 
     def connect_camera(self):
         serial = self.camera_combo.currentData()
-        if self.sdk is None or not serial:
+        if self.sdk is None or not serial or self._closing:
             self.set_status("请先选择相机")
             return
-        if serial in self.connected_camera_serials() or len(self.connected_camera_serials()) >= MAX_CAMERA_STREAMS:
-            self.set_status(f"相机 {serial} 已连接，或六路采集已满")
+        if self.camera is None and serial in self.preview_workers:
+            # Explicit debug connection takes ownership only after the overview
+            # worker has released its SDK handle. Bulk startup never calls here.
+            self._pending_primary_serial = serial
+            self.stop_preview_camera(serial)
+            self.set_status(f"正在释放总览预览，随后连接相机调试：{serial}")
+            return
+        if self.camera is not None or serial in self.connected_camera_serials() or not self.camera_capacity_available(serial):
+            self.set_status(f"相机 {serial} 已连接或正在释放，或对应采集位置已满")
             return
         try:
             self.selected = select_camera(self.cameras, serial)
-            if self.output_dir is not None:
-                try:
-                    capture_directory(self.output_dir, serial, "inside")
-                except (RuntimeError, ValueError) as exc:
-                    self.output_dir = None
-                    self.folder_label.setText("图片目录：请为当前相机重新选择")
-                    self.set_status(f"原图片目录不能用于当前相机：{exc}")
-            self.camera = self.sdk.MvCamera()
-            check(self.camera.MV_CC_CreateHandle(self.selected["device_info"]), "create camera handle")
-            check(self.camera.MV_CC_OpenDevice(self.sdk.MV_ACCESS_Exclusive, 0), "open camera")
-            verify_camera_identity(self.camera, self.sdk, serial)
-            trigger = self.sdk.MVCC_ENUMVALUE()
-            if self.camera.MV_CC_GetEnumValue("TriggerMode", trigger) == 0:
-                self.trigger_original = int(trigger.nCurValue)
-            check(self.camera.MV_CC_SetEnumValue("TriggerMode", self.sdk.MV_TRIGGER_MODE_OFF), "disable trigger")
-            gain_auto = self.sdk.MVCC_ENUMVALUE()
-            if self.camera.MV_CC_GetEnumValue("GainAuto", gain_auto) == 0 and gain_auto.nCurValue != 0:
-                check(self.camera.MV_CC_SetEnumValue("GainAuto", 0), "disable automatic gain")
-            self._refresh_primary_camera_controls()
-            check(self.camera.MV_CC_StartGrabbing(), "start grabbing")
-            self.timer.start()
-            self.set_status(f"已连接 {self.selected['model']} / {serial}")
-            if self.pair_toggle.isChecked():
-                self.enable_dual_preview()
+            self.camera = self._new_capture_worker(self.selected,DUAL_PREVIEW_FPS if self.secondary_camera else None)
+            if self.secondary_camera:
+                self.secondary_camera.request_preview_rate(DUAL_PREVIEW_FPS)
+            self._current_snapshot = None
+            self.camera.start()
+            self.set_status(f"正在连接相机 {serial}")
             self.update_directory_label()
-        except (RuntimeError, cv2.error, OSError) as exc:
-            self.disconnect_camera()
+        except (RuntimeError, OSError, ValueError, KeyError) as exc:
+            self.disconnect_primary_camera()
             self.set_status(f"连接失败：{exc}")
         self.update_controls()
 
-    def disconnect_camera(self):
-        primary_serial = self.selected["serial"] if self.selected is not None else None
-        self.timer.stop()
-        self.disable_dual_preview(restart_primary=False)
-        if self.camera is not None:
-            operations = [lambda: self.camera.MV_CC_StopGrabbing()]
-            if self.primary_rate_before_dual is not None:
-                operations.append(lambda: set_frame_rate_state(self.camera, *self.primary_rate_before_dual))
-            if self.primary_packet_delay_before_dual is not None:
-                operations.append(lambda: restore_packet_pacing(self.camera, self.primary_packet_delay_before_dual))
-            if self.trigger_original is not None:
-                operations.append(lambda: self.camera.MV_CC_SetEnumValue("TriggerMode", self.trigger_original))
-            operations += [lambda: self.camera.MV_CC_CloseDevice(), lambda: self.camera.MV_CC_DestroyHandle()]
-            for operation in operations:
-                try:
-                    operation()
-                except Exception as exc:
-                    self.set_status(f"关闭相机时出错：{exc}")
-        self.camera = None
+    def disconnect_primary_camera(self):
+        self._pending_primary_serial = None
+        worker,self.camera = self.camera,None
         self.selected = None
-        if primary_serial:
-            self.overview_page.clear_camera_frame(primary_serial)
-        self.current_frame = None
-        self.current_frame_info = None
-        self.current_frame_host_ns = None
-        self.trigger_original = None
-        self.primary_rate_before_dual = None
-        self.primary_packet_delay_before_dual = None
-        self.video_label.setText("等待相机画面")
-        self.pose_label.setText("位姿显示已关闭")
-        self.pose_visualization = None
-        self.pose_future = None
-        self.last_gain_requested = None
+        self._retire_camera(worker)
+        self._current_snapshot = None
+        self.current_frame = self.current_frame_info = self.current_frame_host_ns = None
+        self.video_label.clear()
+        self.video_label.setText("等待左路相机画面")
         self.gain_label.setText("未连接")
-        self.setWindowTitle(WINDOW_TITLE)
+        self.last_gain_requested = None
+        self.intrinsics = self.intrinsics_path = None
+        if worker is not None and self.secondary_camera:
+            self.secondary_camera.request_preview_rate(None)
+        self.sync_debug_timer()
         self.update_directory_label()
         self.update_controls()
 
-    def on_pair_toggled(self, enabled):
-        if self.camera is not None:
-            if enabled:
-                self.enable_dual_preview()
-            else:
-                self.disable_dual_preview()
-        self.update_directory_label()
-        self.update_controls()
+    def disconnect_camera(self):
+        """Release both debug lanes for global stop/shutdown."""
+        self.disconnect_primary_camera()
+        self.disable_dual_preview()
 
-    def set_dual_layout(self, enabled):
-        # Keep one shared responsive layout: one camera occupies the full
-        # width, while two cameras divide the same row evenly.
-        self.preview_grid.setColumnStretch(0, 1)
-        self.preview_grid.setColumnStretch(1, 1 if enabled else 0)
-        self.video_label.setMinimumWidth(0)
-        self.secondary_video_label.setMinimumWidth(0)
-        self.primary_video_title.setText(
-            f"{camera_position(self.selected['serial'])}：{self.selected['serial']}" if self.selected else "")
-        self.secondary_video_title.setText(
-            f"{camera_position(self.secondary_selected['serial'])}：{self.secondary_selected['serial']}"
-            if self.secondary_selected else "")
-        self.primary_video_title.setVisible(enabled)
-        self.secondary_video_panel.setVisible(enabled)
-        for widget in (self.secondary_gain_label, self.secondary_gain_spin, self.secondary_gain_actual):
-            widget.setVisible(enabled)
-        self._apply_camera_controls_layout()
-        if not enabled:
-            self.secondary_video_label.clear()
+    def toggle_secondary_camera(self):
+        if self.secondary_camera is not None:
+            self.disable_dual_preview()
+        else:
+            self.enable_dual_preview()
+
+    def update_debug_titles(self):
+        if not hasattr(self,"primary_video_title"):
+            return
+        for label,role,selection in ((self.primary_video_title,"左路",self.selected),
+                                     (self.secondary_video_title,"右路",self.secondary_selected)):
+            label.setText(role+" · "+(CAMERA_POSITIONS.get(selection["serial"],"未绑定") if selection else "未连接"))
+            label.setToolTip(f"{selection['model']} · {selection['serial']} · {selection.get('ip','')}" if selection else "")
+
+    def sync_debug_timer(self):
+        if self.camera is not None or self.secondary_camera is not None:
+            self.timer.start(33 if self.camera is not None and self.secondary_camera is not None else 50)
+        else:
+            self.timer.stop()
 
     def enable_dual_preview(self, serial=None):
-        if self.camera is None or self.secondary_camera is not None or (serial is None and not self.pair_toggle.isChecked()):
+        """Open the explicitly selected right lane, including without a left camera."""
+        serial = serial or self.secondary_camera_combo.currentData()
+        if self.sdk is None or not serial or self._closing or self.secondary_camera is not None:
             return
-        serials = [serial for serial in unique_camera_serials(self.cameras) if serial != self.selected["serial"]]
-        if not serials:
-            self.set_dual_layout(False)
+        if serial == (self.selected or {}).get("serial") or serial == self._pending_primary_serial:
+            self.set_status("同一台相机不能同时用于左路和右路，请选择另一台")
             return
-        secondary = None
-        created = opened = grabbing = False
-        primary_stopped = False
-        secondary_rate_before_dual = None
-        secondary_packet_delay_before_dual = None
+        index = self.secondary_camera_combo.findData(serial)
+        if index >= 0:self.secondary_camera_combo.setCurrentIndex(index)
+        if serial in self.preview_workers:
+            self._pending_secondary_serial = serial
+            self.stop_preview_camera(serial)
+            self.set_status(f"正在释放总览预览，随后连接右路：{serial}")
+            return
+        if serial in self.connected_camera_serials():
+            self.set_status(f"相机 {serial} 已被占用或正在释放")
+            return
+        if not self.camera_capacity_available(serial):
+            self.set_status("对应相机预览位置已满，请先断开一路")
+            return
         try:
-            selected = select_camera(self.cameras, serial or serials[0])
-            if selected["serial"] in self.preview_workers:
-                if not self.stop_preview_camera(selected["serial"], wait=True):
-                    return
-            elif selected["serial"] in self.connected_camera_serials():
-                self.set_status(f"相机 {selected['serial']} 已在其他工作台连接")
-                return
-            elif len(self.connected_camera_serials()) >= MAX_CAMERA_STREAMS:
-                self.set_status("六路相机已连接，请先断开一路")
-                return
-            self.timer.stop()
-            check(self.camera.MV_CC_StopGrabbing(), "stop camera 1 for dual preview")
-            primary_stopped = True
-            self.primary_rate_before_dual = frame_rate_state(self.camera, self.sdk)
-            set_frame_rate_state(self.camera, True, DUAL_PREVIEW_FPS)
-            self.primary_packet_delay_before_dual, _ = configure_packet_pacing(self.camera, self.sdk)
-            check(self.camera.MV_CC_StartGrabbing(), "restart camera 1 at dual frame rate")
-            primary_stopped = False
-
-            secondary = self.sdk.MvCamera()
-            check(secondary.MV_CC_CreateHandle(selected["device_info"]), "create camera 2 handle")
-            created = True
-            check(secondary.MV_CC_OpenDevice(self.sdk.MV_ACCESS_Exclusive, 0), "open camera 2")
-            opened = True
-            verify_camera_identity(secondary, self.sdk, selected["serial"])
-            trigger = self.sdk.MVCC_ENUMVALUE()
-            secondary_trigger_original = (int(trigger.nCurValue) if
-                                          secondary.MV_CC_GetEnumValue("TriggerMode", trigger) == 0 else None)
-            check(secondary.MV_CC_SetEnumValue("TriggerMode", self.sdk.MV_TRIGGER_MODE_OFF),
-                  "disable camera 2 trigger")
-            secondary_rate_before_dual = frame_rate_state(secondary, self.sdk)
-            set_frame_rate_state(secondary, True, DUAL_PREVIEW_FPS)
-            secondary_packet_delay_before_dual, _ = configure_packet_pacing(secondary, self.sdk)
-            check(secondary.MV_CC_StartGrabbing(), "start camera 2")
-            grabbing = True
-
-            self.secondary_camera = secondary
+            selected = select_camera(self.cameras,serial)
+            self.secondary_camera = self._new_capture_worker(selected,DUAL_PREVIEW_FPS if self.camera else None)
             self.secondary_selected = selected
-            self.secondary_trigger_original = secondary_trigger_original
-            self.secondary_rate_before_dual = secondary_rate_before_dual
-            self.secondary_packet_delay_before_dual = secondary_packet_delay_before_dual
-            self.secondary_frame = None
-            self.secondary_frame_info = None
-            self.secondary_frame_host_ns = None
-            self.current_frame = None
-            self.current_frame_info = None
-            self.current_frame_host_ns = None
-            self.frame_stats = new_frame_stats()
-            gain = self.sdk.MVCC_FLOATVALUE()
-            if secondary.MV_CC_GetFloatValue("Gain", gain) == 0:
-                self.secondary_gain_spin.blockSignals(True)
-                self.secondary_gain_spin.setRange(float(gain.fMin), float(gain.fMax))
-                self.secondary_gain_spin.setValue(float(gain.fCurValue))
-                self.secondary_gain_spin.blockSignals(False)
-                self.secondary_gain_actual.setText(f"实际 {gain.fCurValue:.4f}")
-            self.set_dual_layout(True)
-            self.timer.setInterval(round(1000 / DUAL_PREVIEW_FPS))
-            self.timer.start()
-            self.set_status(f"双相机预览：{self.selected['serial']} | {selected['serial']}，"
-                            f"均限速 {DUAL_PREVIEW_FPS:g} fps，包间隔 {CAMERA_PACKET_DELAY_TICKS} ticks")
-        except (RuntimeError, OSError, ValueError) as exc:
-            cleanup_errors = []
-            steps = []
-            if grabbing:
-                steps.append(lambda: secondary.MV_CC_StopGrabbing())
-            if opened:
-                if secondary_rate_before_dual is not None:
-                    steps.append(lambda: set_frame_rate_state(secondary, *secondary_rate_before_dual))
-                if secondary_packet_delay_before_dual is not None:
-                    steps.append(lambda: restore_packet_pacing(secondary, secondary_packet_delay_before_dual))
-                steps.append(lambda: secondary.MV_CC_CloseDevice())
-            if created:
-                steps.append(lambda: secondary.MV_CC_DestroyHandle())
-            if self.primary_rate_before_dual is not None:
-                if not primary_stopped:
-                    steps.append(lambda: self.camera.MV_CC_StopGrabbing())
-                state = self.primary_rate_before_dual
-                steps.append(lambda state=state: set_frame_rate_state(self.camera, *state))
-                self.primary_rate_before_dual = None
-                primary_stopped = True
-            if self.primary_packet_delay_before_dual is not None:
-                ticks = self.primary_packet_delay_before_dual
-                steps.append(lambda ticks=ticks: restore_packet_pacing(self.camera, ticks))
-                self.primary_packet_delay_before_dual = None
-            if primary_stopped:
-                steps.append(lambda: self.camera.MV_CC_StartGrabbing())
-            for step in steps:
-                try:
-                    step()
-                except Exception as cleanup_exc:
-                    cleanup_errors.append(str(cleanup_exc))
-            self.timer.setInterval(50)
-            self.timer.start()
-            self.set_dual_layout(False)
-            detail = f"；恢复时出错：{'; '.join(cleanup_errors)}" if cleanup_errors else ""
-            self.set_status(f"第二台相机无法打开，保持单画面：{exc}{detail}；检查相机 IP 或是否被其他程序占用")
+            self._secondary_snapshot = None
+            self.secondary_frame = self.secondary_frame_info = self.secondary_frame_host_ns = None
+            if self.camera:self.camera.request_preview_rate(DUAL_PREVIEW_FPS)
+            self.secondary_camera.start()
+            self.sync_debug_timer()
+            self.set_status(f"正在连接右路相机 {serial}")
+        except (RuntimeError,OSError,ValueError) as exc:
+            self.disable_dual_preview()
+            self.set_status(f"右路相机无法打开：{exc}")
         self.update_controls()
 
     def disable_dual_preview(self, restart_primary=True):
-        secondary_serial = (self.secondary_selected["serial"]
-                            if self.secondary_selected is not None else None)
-        if self.secondary_camera is not None:
-            secondary = self.secondary_camera
-            self.secondary_camera = None
-            operations = [lambda: secondary.MV_CC_StopGrabbing()]
-            if self.secondary_rate_before_dual is not None:
-                operations.append(lambda: set_frame_rate_state(secondary, *self.secondary_rate_before_dual))
-            if self.secondary_packet_delay_before_dual is not None:
-                operations.append(lambda: restore_packet_pacing(secondary, self.secondary_packet_delay_before_dual))
-            if self.secondary_trigger_original is not None:
-                operations.append(lambda: secondary.MV_CC_SetEnumValue("TriggerMode", self.secondary_trigger_original))
-            operations += [lambda: secondary.MV_CC_CloseDevice(), lambda: secondary.MV_CC_DestroyHandle()]
-            for operation in operations:
-                try:
-                    operation()
-                except Exception as exc:
-                    self.set_status(f"关闭第二台相机时出错：{exc}")
+        self._pending_secondary_serial = None
+        worker,self.secondary_camera = self.secondary_camera,None
         self.secondary_selected = None
-        if secondary_serial:
-            self.overview_page.clear_camera_frame(secondary_serial)
-        self.secondary_rate_before_dual = None
-        self.secondary_packet_delay_before_dual = None
-        self.secondary_trigger_original = None
-        self.secondary_frame = None
-        self.secondary_frame_info = None
-        self.secondary_frame_host_ns = None
-        self.current_frame = None
-        self.current_frame_info = None
-        self.current_frame_host_ns = None
-        self.frame_stats = new_frame_stats()
-        self.stream_quality_label.setText("取帧质量：尚未取帧")
-        self.set_dual_layout(False)
-        if self.camera is not None and (self.primary_rate_before_dual is not None or
-                                        self.primary_packet_delay_before_dual is not None):
-            try:
-                self.timer.stop()
-                self.camera.MV_CC_StopGrabbing()
-                if self.primary_rate_before_dual is not None:
-                    set_frame_rate_state(self.camera, *self.primary_rate_before_dual)
-                if self.primary_packet_delay_before_dual is not None:
-                    restore_packet_pacing(self.camera, self.primary_packet_delay_before_dual)
-                self.primary_rate_before_dual = None
-                self.primary_packet_delay_before_dual = None
-                if restart_primary:
-                    check(self.camera.MV_CC_StartGrabbing(), "restart camera 1")
-                    self.timer.setInterval(50)
-                    self.timer.start()
-            except (RuntimeError, OSError) as exc:
-                self.set_status(f"恢复相机 1 帧率失败：{exc}")
+        self._retire_camera(worker)
+        self._secondary_snapshot = None
+        self.secondary_frame = self.secondary_frame_info = self.secondary_frame_host_ns = None
+        self.secondary_video_label.clear()
+        self.secondary_video_label.setText("等待右路相机画面")
+        self.secondary_gain_actual.setText("未连接")
+        if self.camera and restart_primary:self.camera.request_preview_rate(None)
+        self.sync_debug_timer()
+        self.update_directory_label()
         self.update_controls()
 
+    def update_secondary_gain_display(self, value, preserve_input=False):
+        self.setting_secondary_gain = True
+        self.secondary_gain_slider.setValue(round((value-self.secondary_gain_min)*10))
+        if not preserve_input:self.secondary_gain_spin.setValue(value)
+        self.secondary_gain_actual.setText(f"相机实际 {value:.4f}")
+        self.setting_secondary_gain = False
+
     def set_secondary_gain(self, value):
-        if self.secondary_camera is None:
-            return
-        result = self.secondary_camera.MV_CC_SetFloatValue("Gain", value)
-        if result:
-            self.set_status(f"设置相机 2 增益失败：0x{result:08x}")
-            return
-        gain = self.sdk.MVCC_FLOATVALUE()
-        if self.secondary_camera.MV_CC_GetFloatValue("Gain", gain) == 0:
-            self.secondary_gain_actual.setText(f"实际 {gain.fCurValue:.4f}")
+        if not self.setting_secondary_gain and self.secondary_camera is not None and self.secondary_camera.active:
+            self.secondary_camera.request_gain(value,preserve_input=True)
+
+    def set_secondary_gain_slider(self, position):
+        if not self.setting_secondary_gain and self.secondary_camera is not None and self.secondary_camera.active:
+            value = min(self.secondary_gain_max,self.secondary_gain_min+position/10.)
+            self.secondary_camera.request_gain(value)
+
+    def apply_secondary_gain_input(self):
+        self.secondary_gain_spin.interpretText()
+        self.set_secondary_gain(self.secondary_gain_spin.value())
 
     def update_gain_display(self, value, preserve_input=False):
         self.setting_gain_slider = True
@@ -2856,78 +2640,56 @@ class JointCalibrationWindow(QMainWindow):
             self.write_gain(requested, preserve_input=True)
 
     def write_gain(self, requested, preserve_input=False):
-        result = self.camera.MV_CC_SetFloatValue("Gain", requested)
-        if result:
-            self.set_status(f"设置增益失败：0x{result:08x}")
-            return
-        self.last_gain_requested = requested
-        gain = self.sdk.MVCC_FLOATVALUE()
-        if self.camera.MV_CC_GetFloatValue("Gain", gain) == 0:
-            actual = float(gain.fCurValue)
-            self.update_gain_display(actual, preserve_input=preserve_input)
-            if preserve_input and abs(actual - requested) >= 0.005:
-                self.set_status(f"请求增益 {requested:.2f}，相机实际回读 {actual:.4f}；设备可能使用离散增益档位")
-        else:
-            self.set_status("增益已写入，但读取相机实际增益失败")
+        if self.camera is not None and self.camera.active:
+            self.last_gain_requested = requested
+            self.camera.request_gain(requested, preserve_input)
 
     def update_frame(self):
-        if self.camera is None:
-            return
-        try:
-            frame, info = grab_frame(self.camera, self.sdk, 100)
-        except RuntimeError:
-            frame = info = None
-        self.record_frame_stats("camera1", info)
-        if info is not None and not info["lost_packets"]:
-            self.current_frame, self.current_frame_info = frame, info
-            self.current_frame_host_ns = time.time_ns()
-            self.overview_page.set_camera_frame(self.selected["serial"], frame)
-            display = frame
-            if self.pose_toggle.isChecked() and self.intrinsics is not None:
-                if self.pose_future is not None and self.pose_future.done():
-                    try:
-                        self.pose_visualization, message = self.pose_future.result()
-                        self.pose_label.setText(message)
-                    except (RuntimeError, cv2.error, ValueError) as exc:
-                        self.pose_label.setText(f"位姿计算失败：{exc}")
-                    self.pose_future = None
-                if self.pose_future is None:
-                    _, K, D, square_mm = self.intrinsics
-                    self.pose_future = self.pose_executor.submit(
-                        self.process_pose_frame, frame.copy(), K.copy(), D.copy(), square_mm)
-                if self.pose_visualization is not None:
-                    display = self.pose_visualization
-            self.display_frame(self.video_label, display)
-        if self.secondary_camera is not None:
-            try:
-                second_frame, second_info = grab_frame(self.secondary_camera, self.sdk, 100)
-            except RuntimeError:
-                second_frame = second_info = None
-            self.record_frame_stats("camera2", second_info)
-            if second_info is not None and not second_info["lost_packets"]:
-                self.secondary_frame, self.secondary_frame_info = second_frame, second_info
-                self.secondary_frame_host_ns = time.time_ns()
-                self.overview_page.set_camera_frame(self.secondary_selected["serial"], second_frame)
-                self.display_frame(self.secondary_video_label, second_frame)
         summaries = []
-        for name, label in (("camera1", "相机 1"), ("camera2", "相机 2")):
-            if name == "camera2" and self.secondary_camera is None:
+        for worker,selected,label,snapshot_name,frame_name,info_name,time_name,role in (
+            (self.camera,self.selected,self.video_label,"_current_snapshot","current_frame","current_frame_info","current_frame_host_ns","左路"),
+            (self.secondary_camera,self.secondary_selected,self.secondary_video_label,"_secondary_snapshot","secondary_frame","secondary_frame_info","secondary_frame_host_ns","右路")):
+            if worker is None or selected is None:
                 continue
-            stats = self.frame_stats[name]
-            summaries.append(f"{label} 完整 {stats['frames'] - stats['incomplete']}/{stats['frames']}，"
-                             f"丢包 {stats['lost_packets']}，未取到帧 {stats['read_errors']}")
-        self.stream_quality_label.setText("取帧质量：" + " | ".join(summaries))
+            shot = worker.latest_frame()
+            if (shot is not None and shot.generation==worker.generation and shot.serial==selected["serial"]
+                    and shot is not getattr(self,snapshot_name)):
+                setattr(self,snapshot_name,shot)
+                setattr(self,frame_name,shot.image)
+                setattr(self,info_name,shot.info)
+                setattr(self,time_name,shot.host_unix_ns)
+            if (shot is not None and shot.generation == worker.generation
+                    and shot.serial == selected['serial'] and label.isVisible()):
+                self.display_debug_detection(label, shot)
+            stats = worker.stats()
+            summaries.append(f"{role} 完整 {stats['frames']-stats['incomplete']}/{stats['frames']}，丢包 {stats['lost_packets']}，未取到帧 {stats['read_errors']}")
+        text = "取帧质量："+" | ".join(summaries) if summaries else "取帧质量：尚未取帧"
+        self.stream_quality_label.setText(text)
+        self.stream_quality_label.setToolTip(text)
 
-    def record_frame_stats(self, name, info):
-        stats = self.frame_stats[name]
-        if info is None:
-            stats["read_errors"] += 1
+    def display_debug_detection(self, label, shot):
+        page = self.overview_page
+        bridge = page._perception_bridge
+        enabled = page.perception_toggle.isChecked() and self.detection_debug.overlay.isChecked()
+        camera = CAMERA_POSITIONS.get(shot.serial)
+        value = bridge.latest(camera, shot) if enabled and bridge and camera else None
+        image = shot.image
+        if value:
+            result, image = value
+            config = result.get('inference_config', {})
+            note = (f"检测 {result.get('display_fps', 0):.1f}FPS · "
+                    f"{max(0, time.monotonic()-result['received_monotonic'])*1000:.0f}ms · "
+                    f"{len(result['detections'])} 个目标 · 尺寸 {config.get('imgsz', '—')}")
+            label.set_detections(result['detections'], (result['width'], result['height']),
+                                 page.distance_toggle.isChecked(), note)
+            key = ('detection', result['request_id'], label.width(), label.height())
         else:
-            stats["frames"] += 1
-            lost = int(info["lost_packets"])
-            stats["lost_packets"] += lost
-            if lost:
-                stats["incomplete"] += 1
+            note = ('等待识别结果' if camera else '该相机不属于cam1–10检测范围') if enabled else ''
+            label.set_detections(note=note)
+            key = ('raw', shot.key, label.width(), label.height())
+        if label.presentation_key != key:
+            self.display_frame(label, image)
+            label.presentation_key = key
 
     @staticmethod
     def display_frame(label, display):
@@ -2937,18 +2699,6 @@ class JointCalibrationWindow(QMainWindow):
         label.setPixmap(QPixmap.fromImage(qimage).scaled(
             label.contentsRect().size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
 
-    @staticmethod
-    def process_pose_frame(frame, K, D, square_mm):
-        pose = estimate_board_pose(frame, K, D, square_mm)
-        if pose is None:
-            return frame, "当前画面未检出完整 9×6 棋盘"
-        cv2.drawChessboardCorners(frame, (9, 6), pose["corners"], True)
-        cv2.drawFrameAxes(frame, K, D, pose["rvec"], pose["tvec"], 2 * square_mm, 2)
-        x, y, z = pose["center_mm"]
-        message = (f"棋盘中心 X={x:.1f}  Y={y:.1f}  Z={z:.1f} mm  |  "
-                   f"光心距离={pose['range_mm']:.1f} mm  |  重投影 RMS={pose['rms_px']:.3f} px")
-        return frame, message
-
     def set_output_dir(self, path):
         folder = Path(path).expanduser().resolve()
         folder.mkdir(parents=True, exist_ok=True)
@@ -2957,31 +2707,15 @@ class JointCalibrationWindow(QMainWindow):
         self.update_controls()
 
     def update_directory_label(self):
-        if self.output_dir is None:
-            self.folder_label.setText("图片目录：未选择")
-            self.folder_label.setToolTip("")
-            return
-        if self.selected is None:
-            self.folder_label.setText(f"图片目录根路径：{capture_root(self.output_dir)}")
-            self.folder_label.setToolTip(self.folder_label.text())
-            return
-        kind = "outside" if self.pair_toggle.isChecked() else "inside"
-        try:
-            folder = capture_directory(self.output_dir, self.selected["serial"], kind)
-            self.folder_label.setText(f"图片保存目录：{folder}")
-        except RuntimeError as exc:
-            self.folder_label.setText(str(exc))
+        self.folder_label.setText(f"普通调试图片：{self.output_dir / 'debug_preview'}" if self.output_dir else "图片目录：未选择")
         self.folder_label.setToolTip(self.folder_label.text())
 
-    def intrinsic_directory(self):
-        if self.output_dir is None or self.selected is None:
-            return None
-        return capture_directory(self.output_dir, self.selected["serial"], "inside")
-
-    def pair_directory(self, selected):
-        if self.output_dir is None or selected is None:
-            return None
-        return capture_directory(self.output_dir, selected["serial"], "outside")
+    def debug_capture_directory(self, selected):
+        serial = selected["serial"]
+        if not serial or Path(serial).name != serial or serial in (".", ".."):
+            raise ValueError("相机序列号不能用作保存目录")
+        name = CAMERA_POSITIONS.get(selected["serial"],"unbound")
+        return self.output_dir / "debug_preview" / f"{name}_{selected['serial']}"
 
     def camera_position(self, serial):
         return camera_position(serial)
@@ -2992,7 +2726,7 @@ class JointCalibrationWindow(QMainWindow):
             return self.intrinsics_path
         camera = (self.secondary_camera if self.secondary_selected is not None
                   and selected["serial"] == self.secondary_selected["serial"] else None)
-        settings = camera_metadata(camera, self.sdk) if camera is not None else None
+        settings = camera.settings() if camera is not None else None
         candidates = find_intrinsics_files(selected, settings, self.output_dir)
         recommended = next((path for path, _ in candidates if "calibration_recommended" in str(path)), None)
         return recommended or (candidates[0][0] if candidates else None)
@@ -3000,7 +2734,7 @@ class JointCalibrationWindow(QMainWindow):
     def choose_folder(self):
         start = str(capture_root(self.output_dir) if self.output_dir else Path.home() / "桌面")
         name = QFileDialog.getExistingDirectory(
-            self, "选择图片保存与标定目录", start,
+            self, "选择普通调试图片保存目录", start,
             options=QFileDialog.ShowDirsOnly | QFileDialog.DontUseNativeDialog)
         if name:
             try:
@@ -3009,133 +2743,59 @@ class JointCalibrationWindow(QMainWindow):
             except OSError as exc:
                 self.set_status(f"文件夹不可用：{exc}")
 
-    def secondary_pair_directory(self):
-        return self.pair_directory(self.secondary_selected)
-
-    def save_frame(self):
-        if self.output_dir is None or self.camera is None or self.current_frame is None:
-            self.set_status("请先连接相机并选择图片文件夹")
+    def save_frame(self, lane=None):
+        if self.output_dir is None:
+            self.set_status("请先选择普通图片保存文件夹")
             return
-        created_paths = []
+        owners = [(self.camera,self.selected,"left"),(self.secondary_camera,self.secondary_selected,"right")]
+        chosen = [owners[lane]] if lane in (0,1) else [o for o in owners if o[0] is not None]
+        created = []
         try:
-            pair_id = self.pair_spin.value() if self.pair_toggle.isChecked() else None
-            dual_expected = pair_id is not None and len(unique_camera_serials(self.cameras)) >= 2
-            if dual_expected and self.secondary_camera is None:
-                raise RuntimeError("已发现两台相机，但第二台未连接；本组不保存不完整配对")
-            primary_dir = self.pair_directory(self.selected) if pair_id is not None else self.intrinsic_directory()
-            captures = [(self.camera, self.selected, self.current_frame, self.current_frame_info,
-                         self.current_frame_host_ns, primary_dir)]
-            if pair_id is not None and self.secondary_camera is not None:
-                second_dir = self.secondary_pair_directory()
-                captures.append((self.secondary_camera, self.secondary_selected, self.secondary_frame,
-                                 self.secondary_frame_info, self.secondary_frame_host_ns, second_dir))
-                now = time.time_ns()
-                times = [capture[4] for capture in captures]
-                if any(capture[2] is None or capture[3] is None or timestamp is None or
-                       now - timestamp > 1_000_000_000 for capture, timestamp in zip(captures, times)):
-                    raise RuntimeError("两台相机没有新鲜的完整画面；请等待预览恢复后重试")
-                if abs(times[0] - times[1]) > 300_000_000:
-                    raise RuntimeError("两台相机最近帧的接收时间相差超过 300 ms；本组未保存")
-            for camera, selected, frame, info, host_ns, folder in captures:
-                folder.mkdir(parents=True, exist_ok=True)
-                validate_capture_folder(folder, selected["model"], selected["serial"])
-                if pair_id is not None:
-                    for path in folder.glob("frame_*.json"):
-                        if json.loads(path.read_text(encoding="utf-8")).get("pair_id") == pair_id:
-                            raise RuntimeError(f"{selected['serial']} 的外参组号 {pair_id} 已保存")
-                    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                    if not cv2.findChessboardCornersSB(gray, (9, 6))[0]:
-                        raise RuntimeError(f"{selected['serial']} 未检出完整 9×6 棋盘，本组未保存")
-            pair_capture_ns = time.time_ns()
-            saved = []
-            for camera, selected, frame, info, host_ns, folder in captures:
+            if not chosen:raise RuntimeError("请先连接左路或右路相机")
+            captures = []
+            for worker,selected,side in chosen:
+                shot = worker.latest_frame() if worker else None
+                if (worker is None or selected is None or not worker.active or shot is None or
+                        shot.serial!=selected["serial"] or shot.generation!=worker.generation):
+                    raise RuntimeError("所选相机没有当前连接的完整画面")
+                if time.time_ns()-shot.host_unix_ns>1_000_000_000:
+                    raise RuntimeError("所选相机画面不新鲜，请等待采集恢复")
+                if shot.info.get("lost_packets",0):raise RuntimeError("所选相机画面不完整")
+                captures.append((selected,side,shot))
+            for selected,side,shot in captures:
+                folder = self.debug_capture_directory(selected)
+                folder.mkdir(parents=True,exist_ok=True)
+                validate_capture_folder(folder,selected["model"],selected["serial"])
                 image_path = next_frame_path(folder)
-                created_paths.append(image_path)
-                if not cv2.imwrite(str(image_path), frame):
-                    raise RuntimeError(f"无法保存图像：{image_path}")
-                gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                metadata = {
-                    "capture_app": "mvs_gui",
-                    "camera_model": selected["model"], "camera_serial": selected["serial"],
-                    "camera_ip": selected["ip"],
-                    "host_interface_ip": selected["host_interface_ip"],
-                    "sdk_version": f"0x{self.sdk.MvCamera.MV_CC_GetSDKVersion():08x}",
-                    "settings": camera_metadata(camera, self.sdk), "frame": info,
-                    "image_stats": {"mean": float(np.mean(gray)), "min": int(gray.min()),
-                                    "max": int(gray.max())},
-                    "conversion": "MVS RGB8 then OpenCV BGR8", "capture_unix_ns": pair_capture_ns,
-                    "frame_host_unix_ns": host_ns,
-                }
-                if pair_id is not None:
-                    metadata["pair_id"] = pair_id
-                if len(captures) == 2:
-                    metadata["paired_camera_serial"] = next(
-                        item[1]["serial"] for item in captures if item[1]["serial"] != selected["serial"])
-                json_path = image_path.with_suffix(".json")
-                created_paths.append(json_path)
-                json_path.write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
-                saved.append(image_path)
-            label = f"外参组 {pair_id}" if pair_id is not None else "普通采集"
-            self.set_status(f"已保存 {label}：{', '.join(str(path) for path in saved)}（各有同名 JSON）")
-        except (RuntimeError, OSError, ValueError, json.JSONDecodeError, cv2.error) as exc:
-            for path in reversed(created_paths):
-                path.unlink(missing_ok=True)
+                created.append(image_path)
+                if not cv2.imwrite(str(image_path),shot.image):raise RuntimeError(f"无法保存图像：{image_path}")
+                gray = cv2.cvtColor(shot.image,cv2.COLOR_BGR2GRAY)
+                metadata = dict(capture_app="mvs_gui_debug",capture_kind="ordinary_debug",debug_lane=side,
+                    camera_model=selected["model"],camera_serial=selected["serial"],camera_ip=selected.get("ip"),
+                    host_interface_ip=selected.get("host_interface_ip"),sdk_version=f"0x{self.sdk.MvCamera.MV_CC_GetSDKVersion():08x}",
+                    settings=shot.settings,frame=shot.info,connection_generation=shot.generation,
+                    image_stats=dict(mean=float(np.mean(gray)),min=int(gray.min()),max=int(gray.max())),
+                    conversion="MVS RGB8 then OpenCV BGR8",capture_unix_ns=time.time_ns(),frame_host_unix_ns=shot.host_unix_ns)
+                target = image_path.with_suffix(".json")
+                created.append(target)
+                target.write_text(json.dumps(metadata,ensure_ascii=False,indent=2),encoding="utf-8")
+            self.set_status("已保存普通调试原图及JSON："+"、".join(str(p) for p in created if p.suffix==".png"))
+        except (RuntimeError,OSError,ValueError,cv2.error) as exc:
+            for target in reversed(created):target.unlink(missing_ok=True)
             self.set_status(f"保存失败：{exc}")
 
     def start_calibration(self):
-        if self.output_dir is None:
-            self.set_status("请先选择含棋盘图像的文件夹")
-            return
-        if self.calibration_process is not None and self.calibration_process.state() != QProcess.NotRunning:
-            return
-        try:
-            images_dir = self.intrinsic_directory() if self.selected else self.output_dir
-            images = calibration_images(images_dir, self.selected)
-        except (RuntimeError, OSError, ValueError, json.JSONDecodeError) as exc:
-            self.set_status(f"标定输入不可用：{exc}")
-            return
-        if len(images) < 15:
-            self.set_status(f"当前目录只有 {len(images)} 张图像；至少需要 15 张有效棋盘照片")
-            return
-        stamp = time.strftime("%Y%m%d_%H%M%S")
-        self.calibration_output = images_dir / f"calibration_{stamp}"
-        self.calibration_process = QProcess(self)
-        self.calibration_process.setProcessChannelMode(QProcess.MergedChannels)
-        self.calibration_process.readyReadStandardOutput.connect(self.read_calibration_output)
-        self.calibration_process.finished.connect(self.calibration_finished)
-        self.calibration_process.errorOccurred.connect(self.calibration_error)
-        arguments = ["-m", "calibration_system.camera.intrinsic_calibration",
-                     "--images", str(images_dir), "--output", str(self.calibration_output),
-                     "--square-mm", str(self.square_spin.value()), "--fix-k3"]
-        self.calibration_process.start(sys.executable, arguments)
-        self.set_status(f"正在计算内参，输入 {len(images)} 张图像；结果目录 {self.calibration_output}")
-        self.update_controls()
+        self.open_joint_calibration(1)
 
-    def calibration_error(self, _error):
-        self.set_status(f"标定程序启动或运行失败：{self.calibration_process.errorString()}")
-        self.update_controls()
-
-    def read_calibration_output(self):
-        if self.calibration_process is None:
-            return
-        output = bytes(self.calibration_process.readAllStandardOutput()).decode("utf-8", errors="replace")
-        for line in output.splitlines():
-            self.log_bus.append(line, LogSource.CAMERA)
-
-    def calibration_finished(self, exit_code, _status):
-        self.read_calibration_output()
-        path = self.calibration_output / "intrinsics.json"
-        if exit_code == 0 and path.is_file():
-            try:
-                self.set_intrinsics(path, self.selected,
-                                    camera_metadata(self.camera, self.sdk) if self.camera else None)
-                data = self.intrinsics[0]
-                self.set_status(f"内参已生成：有效 {data['used_images']} 张，RMS {data['calibration_rms_px']:.4f} px")
-            except (RuntimeError, KeyError, ValueError, OSError) as exc:
-                self.set_status(f"内参已生成，但未载入实时位姿：{exc}")
-        else:
-            self.set_status(f"标定失败，退出码 {exit_code}；请查看下方日志")
-        self.update_controls()
+    def open_joint_calibration(self, step=0):
+        self.show_page(PAGE_CAM_LIDAR)
+        self.cam_lidar_page.tabs.setCurrentIndex(step)
+        if self.selected is not None and step in (1, 2):
+            serial = self.selected["serial"]
+            ordered = list(self.cam_lidar_page.session.data["cameras"]) if self.cam_lidar_page.session else []
+            if step == 1 and self.cam_lidar_page.session and serial in self.cam_lidar_page.session.data["cameras"].values():
+                camera = next(c for c in ordered if self.cam_lidar_page.session.data["cameras"][c] == serial)
+                self.cam_lidar_page.tasks.selectRow(ordered.index(camera))
 
     def set_intrinsics(self, path, selected=None, settings=None):
         path = Path(path).expanduser().resolve()
@@ -3152,68 +2812,19 @@ class JointCalibrationWindow(QMainWindow):
         self.intrinsics = intrinsics
         self.intrinsics_path = path
         self.camera_intrinsics_paths[intrinsics[0]["camera_serial"]] = path
-        self.pose_visualization = None
-        self.pose_future = None
-        self.intrinsics_label.setText(str(path))
-        self.intrinsics_label.setToolTip(
-            f"{path}\n相机 {intrinsics[0]['camera_serial']} | "
-            f"{intrinsics[0]['image_width']}×{intrinsics[0]['image_height']} | "
-            f"RMS {intrinsics[0].get('calibration_rms_px', float('nan')):.4f} px")
         self.update_controls()
 
-    def choose_found_intrinsics(self):
-        if self.selected is None or self.camera is None:
-            self.set_status("请先连接要使用内参的相机")
-            return
-        settings = camera_metadata(self.camera, self.sdk)
-        candidates = find_intrinsics_files(self.selected, settings, self.output_dir)
-        if not candidates:
-            self.set_status("未找到此相机的内参；可点击“浏览内参文件…”手动选择 intrinsics.json")
-            return
-        labels = [f"{item['camera_serial']} | {item['image_width']}×{item['image_height']} | "
-                  f"RMS {item.get('calibration_rms_px', float('nan')):.4f} px | {path}"
-                  for path, item in candidates]
-        choice, ok = QInputDialog.getItem(self, "选择已有内参", "请选择与当前镜头及对焦设置对应的结果：",
-                                          labels, 0, False)
-        if ok:
-            path = candidates[labels.index(choice)][0]
-            try:
-                self.set_intrinsics(path, self.selected, settings)
-                self.set_status(f"已载入内参：{path}")
-            except (RuntimeError, KeyError, ValueError, OSError) as exc:
-                self.set_status(f"内参不能使用：{exc}")
-
-    def choose_intrinsics(self):
-        start = str(self.intrinsics_path or self.output_dir or Path.home())
-        name, _ = QFileDialog.getOpenFileName(self, "选择内参 JSON", start, "JSON (*.json)")
-        if name:
-            try:
-                settings = camera_metadata(self.camera, self.sdk) if self.camera else None
-                self.set_intrinsics(name, self.selected, settings)
-                self.set_status(f"已载入内参：{name}")
-            except (RuntimeError, KeyError, ValueError, OSError) as exc:
-                self.set_status(f"内参不能使用：{exc}")
-
     def open_stereo_dialog(self):
-        if self.stereo_dialog is None:
-            self.stereo_dialog = StereoCalibrationDialog(self, log_bus=self.log_bus)
-        if self.selected is not None:
-            for index in range(2):
-                if not self.stereo_dialog.folders[index].text():
-                    self.stereo_dialog.use_current(index)
-        self.stereo_dialog.show()
-        self.stereo_dialog.raise_()
-        self.stereo_dialog.activateWindow()
-
-    def on_pose_toggled(self, enabled):
-        if not enabled:
-            self.pose_visualization = None
-            self.pose_future = None
-            self.pose_label.setText("位姿显示已关闭")
-        else:
-            self.pose_label.setText("正在检测完整 9×6 棋盘…")
+        self.open_joint_calibration(2)
 
     def closeEvent(self, event):
+        if self.cam_lidar_page.has_running_processes():
+            self.set_status("请先在联合标定中停止任务，等待文件和设备释放后再退出")
+            event.ignore()
+            return
+        if self._shutdown_complete:
+            event.accept()
+            return
         running_intrinsics = self.calibration_process is not None and self.calibration_process.state() != QProcess.NotRunning
         running_stereo = (self.stereo_dialog is not None and self.stereo_dialog.process is not None
                           and self.stereo_dialog.process.state() != QProcess.NotRunning)
@@ -3221,15 +2832,29 @@ class JointCalibrationWindow(QMainWindow):
             hasattr(self, "cam_lidar_page") and
             self.cam_lidar_page.has_running_processes()
         )
-        if running_intrinsics or running_stereo or running_cam_lidar:
+        if not self._closing and (running_intrinsics or running_stereo):
             answer = QMessageBox.question(
                 self, "标定仍在进行",
                 "退出将中断正在进行的标定或采集任务，确定退出吗？")
             if answer != QMessageBox.Yes:
                 event.ignore()
                 return
+        self._closing = True
+        if self._camera_discovery is not None and self._camera_discovery.isRunning():
+            event.ignore()
+            self._close_retry_timer.start(50)
+            return
+        self.overview_page.shutdown_perception()
         self._sensor_start_timer.stop()
         self._sensor_start_queue.clear()
+        self.stop_all_preview_cameras()
+        self.disconnect_camera()
+        self.cam_lidar_page.disconnect_camera()
+        if (self._stopping_preview_workers or self.cam_lidar_page.stopping_cameras or
+                self.overview_page._perception_stopping):
+            event.ignore()
+            self._close_retry_timer.start(50)
+            return
         if running_intrinsics:
             self.calibration_process.terminate()
             self.calibration_process.waitForFinished(2000)
@@ -3243,17 +2868,28 @@ class JointCalibrationWindow(QMainWindow):
         self.stop_radar()
         self.stop_all_preview_cameras()
         self.disconnect_camera()
-        self.lidar_page.shutdown()
+        if not getattr(self, '_lidar_shutdown_started', False):
+            self._lidar_shutdown_started = True
+            for page in self.lidar_pages.values():
+                page.shutdown()
+        if any(page.fusion_process.state() != QProcess.NotRunning for page in self.lidar_pages.values()):
+            # Allow the bridge to publish stopped history and release ROS before
+            # Qt destroys its owned QProcess; keep the event loop responsive.
+            event.ignore()
+            self._close_retry_timer.start(50)
+            return
         if hasattr(self, "cam_lidar_page"):
             self.cam_lidar_page.shutdown()
-        self.pose_executor.shutdown(wait=False, cancel_futures=True)
         if self.sdk is not None:
             self.sdk.MvCamera.MV_CC_Finalize()
+        self._shutdown_complete = True
+        self._close_retry_timer.stop()
         event.accept()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--integrated-session", type=Path, help="集成系统自己的标定会话目录")
     parser.add_argument("--serial", help="initial camera serial number")
     parser.add_argument("--output-dir", type=Path, help="initial image folder; can be changed in GUI")
     parser.add_argument("--intrinsics", type=Path, help="initial intrinsics JSON; can be changed in GUI")
@@ -3268,7 +2904,7 @@ def main():
         "calibration" / "radar_calibration_points.csv")
     parser.add_argument(
         "--cam1-at128p-session", type=Path,
-        help="initial cam1-AT128P FAST-Calib session folder")
+        help="旧入口参数；请在联合标定中使用“导入会话副本”")
     args = parser.parse_args()
     if args.square_mm <= 0:
         parser.error("--square-mm must be positive")

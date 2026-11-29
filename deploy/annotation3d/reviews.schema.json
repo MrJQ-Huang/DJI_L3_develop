@@ -1,0 +1,123 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Explicit CAM01 front person/car exhaustive reviews",
+  "type": "object",
+  "required": [
+    "schema",
+    "frames"
+  ],
+  "properties": {
+    "schema": {
+      "const": "agps-annotation3d-reviews-v1"
+    },
+    "version": {
+      "const": 1
+    },
+    "scope": {
+      "const": "cam1_front_person_car"
+    },
+    "updated_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "output_root": {
+      "type": "string",
+      "description": "Repository-relative edited-label output root"
+    },
+    "scene_root": {
+      "type": "string"
+    },
+    "frames": {
+      "type": "object",
+      "patternProperties": {
+        "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}/[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$": {
+          "type": "object",
+          "required": [
+            "scene",
+            "frame",
+            "label_path",
+            "label_sha256",
+            "reviewer",
+            "reviewed_at",
+            "scope",
+            "human_verified",
+            "full_scene_3d_verified",
+            "source_fingerprint",
+            "source_files",
+            "action",
+            "review_status",
+            "exhaustive_within_scope"
+          ],
+          "properties": {
+            "scene": {
+              "type": "string"
+            },
+            "frame": {
+              "type": "string"
+            },
+            "label_path": {
+              "type": "string",
+              "description": "Path relative to the review output root"
+            },
+            "label_sha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "reviewer": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "reviewed_at": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "scope": {
+              "const": "cam1_front_person_car"
+            },
+            "human_verified": {
+              "const": true
+            },
+            "full_scene_3d_verified": {
+              "const": false
+            },
+            "source_fingerprint": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "source_files": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "path",
+                  "sha256"
+                ],
+                "properties": {
+                  "path": {
+                    "type": "string"
+                  },
+                  "sha256": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$"
+                  }
+                }
+              }
+            },
+            "action": {
+              "const": "explicit_frame_review_button"
+            },
+            "review_status": {
+              "const": "reviewed"
+            },
+            "exhaustive_within_scope": {
+              "const": true
+            }
+          }
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "$comment": "Import must verify current edited-label bytes, source hashes, scope and scene/frame identity. Empty reviewed labels are negative only within CAM01 front person/car scope. Never promote to full-scene 3D ground truth."
+}

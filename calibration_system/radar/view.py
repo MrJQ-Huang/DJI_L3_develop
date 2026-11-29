@@ -1,9 +1,11 @@
 """ARS548 point-cloud and corner-reflector distance widgets."""
 
 import math
+import time
 
-from PyQt5.QtCore import QPointF, QRectF, Qt
-from PyQt5.QtGui import QColor, QFont, QPainter, QPen
+import numpy as np
+from PyQt5.QtCore import QPointF, QRectF, Qt, QTimer
+from PyQt5.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
 from PyQt5.QtWidgets import (
     QFrame,
     QGridLayout,
@@ -13,23 +15,165 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
-from calibration_system.core.theme import COLORS
-from calibration_system.lidar.view import PointCloudView
+from calibration_system.integrated_calibration.core.theme import COLORS
+from calibration_system.integrated_calibration.lidar.view import PointCloudView
 
 
 class RadarPointCloudView(PointCloudView):
     """PointCloud2 preview specialized for the ARS548 detection topic."""
 
+    PROJECTION_Y = 0.5
+    POINT_COLOR = "#155eaa"
+    TARGET_COLOR = "#c52236"
+    TARGET_SIZE = 12
+    TARGET_TIMEOUT_MS = 1000
+    DISPLAY_RATIOS = (100, 80, 60, 40, 20)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.detection = None
+        self.candidates = np.empty((0, 3))
+        self._candidate_frame = ""
+        self._detected_at = 0.0
+        self._target_timer = QTimer(self)
+        self._target_timer.setSingleShot(True)
+        self._target_timer.timeout.connect(self.set_detection)
         self.set_source_label("RADAR", "continental")
         self.setMinimumSize(230, 220)
+        self.set_point_size(5)
+        self.point_ratio = 100
+        self._full_points = self.points
+        self._full_intensity = self.intensity
 
-    def set_detection(self, detection):
-        """Compatibility hook for the existing radar page lifecycle."""
-        self.detection = detection
+    def set_points(self, points):
+        super().set_points(points)
+        self._full_points = self.points
+        self._full_intensity = self.intensity
+        self._apply_point_ratio()
+
+    def set_point_ratio(self, percent):
+        if percent not in self.DISPLAY_RATIOS:
+            raise ValueError("unsupported point display percentage")
+        self.point_ratio = int(percent)
+        self._apply_point_ratio()
+
+    def _apply_point_ratio(self):
+        count = len(self._full_points)
+        shown = math.ceil(count * self.point_ratio / 100)
+        if 0 < shown < count:
+            indices = np.linspace(0, count - 1, shown, dtype=int)
+            self.points = self._full_points[indices]
+            self.intensity = self._full_intensity[indices]
+        else:
+            self.points = self._full_points
+            self.intensity = self._full_intensity
+        self._last_point_count = len(self.points)
         self.update()
+
+    def _fit_to_points(self):
+        if not len(self.points):
+            return
+        # Include every detection and the origin, not LiDAR's 1-99% fit.
+        self.center = np.zeros(3, dtype=float)
+        points = np.vstack((self.points, self.center))
+        right, up = self._camera_coordinates(points)
+        mid_right = (float(right.min()) + float(right.max())) / 2
+        mid_up = (float(up.min()) + float(up.max())) / 2
+        cy, sy = math.cos(self.yaw), math.sin(self.yaw)
+        cp, sp = math.cos(self.pitch), math.sin(self.pitch)
+        self.center = (
+            mid_right * np.array([cy, -sy, 0.0]) +
+            mid_up * np.array([sy * sp, cy * sp, cp]))
+        scale_span = max(
+            float(np.ptp(right)) / max(1, self.width() - 40),
+            float(np.ptp(up)) / max(1, self.height() - 110))
+        self.span = max(4.0, min(self.width(), self.height()) * scale_span * 1.05)
+        self._fit_on_next_frame = False
+
+    def _draw_points(self, painter, visible_pixels, visible_intensity):
+        if not len(visible_pixels):
+            return
+        # A single opaque FlatColor pass: no RCS cutoff, outline or faded points.
+        pen = QPen(QColor(self.POINT_COLOR), self.point_size)
+        pen.setCapStyle(Qt.RoundCap)
+        painter.setPen(pen)
+        painter.drawPoints(QPolygonF([QPointF(*point) for point in visible_pixels]))
+
+    def set_detection(self, detection=None):
+        self._target_timer.stop()
+        self.detection = None
+        self.candidates = np.empty((0, 3))
+        if isinstance(detection, dict):
+            candidates = []
+            for point in (detection.get("candidates") or [])[:800]:
+                try:
+                    xyz = np.array([point[axis] for axis in "xyz"], dtype=float)
+                    if xyz.shape == (3,) and np.isfinite(xyz).all():
+                        candidates.append(xyz)
+                except (KeyError, TypeError, ValueError):
+                    continue
+            self.candidates = np.asarray(candidates, dtype=float).reshape(-1, 3)
+            self._candidate_frame = detection.get("frame_id", "")
+        if isinstance(detection, dict) and detection.get("detected"):
+            try:
+                xyz = np.array([detection[axis] for axis in "xyz"], dtype=float)
+                valid = xyz.shape == (3,) and np.isfinite(xyz).all()
+            except (KeyError, TypeError, ValueError):
+                valid = False
+            if valid:
+                self.detection = dict(detection, x=xyz[0], y=xyz[1], z=xyz[2])
+        if self.detection or len(self.candidates):
+            self._detected_at = time.monotonic()
+            self._target_timer.start(self.TARGET_TIMEOUT_MS)
+        self.update()
+
+    def set_stream_state(self, state):
+        super().set_stream_state(state)
+        if self.stream_state != "online":
+            self.set_detection(None)
+
+    def _draw_overlay(self, painter):
+        detection = self.detection
+        if (self.stream_state != "online" or not len(self.points)
+                or time.monotonic() - self._detected_at >= self.TARGET_TIMEOUT_MS / 1000):
+            return
+        if len(self.candidates) and self._candidate_frame == self._frame_id:
+            pixels = self.project(self.candidates)
+            visible = ((pixels[:, 0] >= 0) & (pixels[:, 0] < self.width()) &
+                       (pixels[:, 1] >= 54) & (pixels[:, 1] < self.height() - 30))
+            painter.save()
+            pen = QPen(QColor(self.TARGET_COLOR), 8)
+            pen.setCapStyle(Qt.RoundCap)
+            painter.setPen(pen)
+            painter.drawPoints(QPolygonF([QPointF(*p) for p in pixels[visible]]))
+            painter.restore()
+        if not detection or detection.get("frame_id") != self._frame_id:
+            return
+        # Project the detector's actual XYZ, independently of display sampling.
+        xyz = np.array([[detection[axis] for axis in "xyz"]])
+        x, y = self.project(xyz)[0]
+        if not (0 <= x < self.width() and 54 <= y < self.height() - 30):
+            return
+        painter.save()
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(self.TARGET_COLOR))
+        painter.drawEllipse(QPointF(x, y), self.TARGET_SIZE / 2, self.TARGET_SIZE / 2)
+        font = QFont(self.font())
+        font.setPointSize(10)
+        font.setWeight(QFont.DemiBold)
+        painter.setFont(font)
+        text = f"角反候选 {float(np.linalg.norm(xyz)):.2f} m"
+        metrics = painter.fontMetrics()
+        text = metrics.elidedText(text, Qt.ElideRight, max(1, self.width() - 28))
+        width, height = metrics.horizontalAdvance(text) + 12, metrics.height() + 6
+        left = x + 11 if x + 11 + width <= self.width() - 8 else x - 11 - width
+        bounds = QRectF(max(8, min(left, self.width() - width - 8)),
+                        max(54, min(y - height - 8, self.height() - height - 30)),
+                        width, height)
+        painter.fillRect(bounds, QColor(self.CANVAS_COLORS["canvas"]))
+        painter.setPen(QColor(self.TARGET_COLOR))
+        painter.drawText(bounds, Qt.AlignCenter, text)
+        painter.restore()
 
 
 class _RangeTrend(QWidget):
@@ -136,7 +280,7 @@ class RadarRangePanel(QFrame):
         eyebrow = QLabel("CORNER REFLECTOR / RANGE")
         eyebrow.setObjectName("radarRangeEyebrow")
         layout.addWidget(eyebrow)
-        title = QLabel("角反当前距离")
+        title = QLabel("首选角反候选")
         title.setObjectName("radarRangeTitle")
         layout.addWidget(title)
         self.value = QLabel("—")
@@ -151,7 +295,8 @@ class RadarRangePanel(QFrame):
         meta.setVerticalSpacing(3)
         self.meta = {}
         for row, (key, label, value) in enumerate((
-                ("target", "期望 / 容差", "自动"),
+                ("mode", "环境 / 候选", "—"),
+                ("target", "期望 / 容差", "无优先距离"),
                 ("error", "距离误差", "—"),
                 ("samples", "历史样本", "0"),
                 ("sigma", "距离 σ", "—"))):
@@ -171,11 +316,14 @@ class RadarRangePanel(QFrame):
         self.expected = float(expected or 0.0)
         self.tolerance = float(tolerance or 0.0)
         self.meta["target"].setText(
-            "自动" if self.expected <= 0.0
+            "无优先距离" if self.expected <= 0.0
             else f"{self.expected:.1f} ± {self.tolerance:.1f} m")
         self._refresh()
 
     def set_detection(self, detection):
+        mode = {"indoor": "室内", "outdoor": "室外"}.get((detection or {}).get("mode"), "—")
+        count = len((detection or {}).get("candidates", []))
+        self.meta["mode"].setText(f"{mode} / {count}")
         self.detection = detection if detection and detection.get("detected") else None
         self._refresh()
 
@@ -210,10 +358,14 @@ class RadarRangePanel(QFrame):
             distance = float(self.detection.get("range", float("nan")))
             self.value.setText(f"{distance:.3f} m" if math.isfinite(distance) else "—")
             error = distance - self.expected if self.expected > 0.0 else None
-            in_tolerance = error is None or abs(error) <= self.tolerance
-            self.status.setText("已捕获 · 在容差内" if in_tolerance else "已捕获 · 超出容差")
+            if error is None:
+                text = "已捕获候选 · 未设优先距离"
+            else:
+                text = ("已捕获候选 · 在容差内" if abs(error) <= self.tolerance
+                        else "已捕获候选 · 超出容差")
+            self.status.setText(text)
             self.status.setProperty("active", True)
-            self.meta["error"].setText("自动" if error is None else f"{error:+.3f} m")
+            self.meta["error"].setText("—" if error is None else f"{error:+.3f} m")
         self.status.style().unpolish(self.status)
         self.status.style().polish(self.status)
         self.status.update()

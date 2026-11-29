@@ -4,6 +4,12 @@ set -euo pipefail
 workspace="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 setup="$workspace/install/setup.bash"
 params="$workspace/src/nebula_bev_tools/config/corner_reflector.yaml"
+saved_params="$workspace/config/corner_reflector.local.yaml"
+detector_args=(--ros-args --params-file "$params")
+if [[ -f "$saved_params" ]]; then
+  detector_args+=(--params-file "$saved_params")
+  echo "Loading saved corner-reflector filters: $saved_params"
+fi
 sensor_ip="${ARS548_SENSOR_IP:-10.13.1.113}"
 host_ip="${ARS548_HOST_IP:-}"
 driver_binary="$workspace/install/nebula_continental/lib/nebula_continental/continental_ars548_ros_wrapper_node"
@@ -48,6 +54,8 @@ export ARS548_HOST_IP="$host_ip"
 "$workspace/scripts/check_network.sh"
 
 set +u
+export ROS_LOG_DIR="${ROS_LOG_DIR:-$workspace/log/ros-${UID}}"
+mkdir -p -- "$ROS_LOG_DIR"
 source /opt/ros/humble/setup.bash
 source "$setup"
 set -u
@@ -92,7 +100,7 @@ if ! kill -0 "$driver_pid" 2>/dev/null; then
 fi
 
 setsid bash -c 'exec 9>&-; exec ros2 run nebula_bev_tools corner_reflector_node "$@"' bash \
-  --ros-args --params-file "$params" &
+  "${detector_args[@]}" &
 detector_pid=$!
 
 echo "ARS548 driver PID: $driver_pid"

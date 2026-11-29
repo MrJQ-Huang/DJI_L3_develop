@@ -1,0 +1,34 @@
+[
+  {
+    "path": "models/yolov8n.pt",
+    "url": "https://github.com/ultralytics/assets/releases/download/v8.3.0/yolov8n.pt",
+    "sha256": "f59b3d833e2ff32e194b5bb8e08d211dc7c5bdf144b90d2c8412c47ccfc83b36",
+    "bytes": 6549796,
+    "license": "AGPL-3.0; alternative Ultralytics Enterprise license available",
+    "license_url": "https://www.ultralytics.com/license"
+  },
+  {
+    "path": "models/yolov8m.pt",
+    "url": "https://github.com/ultralytics/assets/releases/download/v8.3.0/yolov8m.pt",
+    "sha256": "5d4a90cdc7a21786cc59cd19778e9eafff836df9e2da32524737c7ee6efe4fe5",
+    "bytes": 52136884,
+    "license": "AGPL-3.0; alternative Ultralytics Enterprise license available",
+    "license_url": "https://www.ultralytics.com/license"
+  },
+  {
+    "path": "examples/bus.jpg",
+    "url": "https://raw.githubusercontent.com/ultralytics/ultralytics/e544db43838fd058370cad216bf82a7639f29b35/ultralytics/assets/bus.jpg",
+    "sha256": "c02019c4979c191eb739ddd944445ef408dad5679acab6fd520ef9d434bfbc63",
+    "bytes": 137419,
+    "license": "Distributed in the AGPL-3.0 Ultralytics repository; separate photo license not declared",
+    "license_url": "https://www.ultralytics.com/license"
+  },
+  {
+    "path": "examples/zidane.jpg",
+    "url": "https://raw.githubusercontent.com/ultralytics/ultralytics/e544db43838fd058370cad216bf82a7639f29b35/ultralytics/assets/zidane.jpg",
+    "sha256": "16d73869e3267a7d4ed00de8e860833bd1657c1b252e94c0c348277adc7b6edb",
+    "bytes": 50427,
+    "license": "Distributed in the AGPL-3.0 Ultralytics repository; separate photo license not declared",
+    "license_url": "https://www.ultralytics.com/license"
+  }
+]

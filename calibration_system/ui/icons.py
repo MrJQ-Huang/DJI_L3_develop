@@ -3,7 +3,7 @@
 from pathlib import Path
 from PyQt5.QtCore import QPointF, QRectF, Qt
 from PyQt5.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
-from calibration_system.core.theme import COLORS
+from calibration_system.integrated_calibration.core.theme import COLORS
 
 
 _BRAND_ASSET = Path(__file__).resolve().parents[2] / "assets" / "icons" / "311-lab-badge.png"
@@ -81,7 +81,11 @@ def sidebar_toggle_icon(collapsed):
 
 
 def navigation_icon(index):
-    """Return a crisp 2x line icon for a workstation page."""
+    """Draw on a 24px canvas; semantic page IDs stay 2=radar, 3=LiDAR.
+
+    A shared 1.5px round stroke and roughly 2..22px ink bounds keep sensor
+    icons balanced with the camera/grid when displayed at 20px or high DPI.
+    """
     pixmap = QPixmap(48, 48)
     pixmap.setDevicePixelRatio(2)
     pixmap.fill(Qt.transparent)
@@ -99,25 +103,24 @@ def navigation_icon(index):
         painter.drawLine(9, 3, 15, 3)
         painter.drawLine(15, 3, 17, 6)
     elif index == 2:
-        # Millimetre-wave radar: a transmitter dot with expanding wave fronts.
-        # The previous compass-like icon suggested orientation rather than a
-        # sensing device, so keep the visual language unambiguous at 20 px.
-        painter.drawEllipse(QPointF(6, 12), 1.6, 1.6)
-        painter.drawLine(QPointF(7.5, 12), QPointF(10, 12))
-        for radius in (4.5, 7.5, 10.5):
-            painter.drawArc(QRectF(6 - radius, 12 - radius, radius * 2, radius * 2),
-                            -42 * 16, 84 * 16)
+        # A full radar scope fills the same optical area as the other pages.
+        # Keep only one range ring, sweep and return so 20px stays legible.
+        painter.drawEllipse(QPointF(12, 12), 9.5, 9.5)
+        painter.drawEllipse(QPointF(12, 12), 5, 5)
+        painter.drawLine(QPointF(12, 12), QPointF(18.7, 5.3))
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(COLORS["muted"]))
+        painter.drawEllipse(QPointF(7, 9), 1.3, 1.3)
     elif index == 3:
-        # LiDAR: a compact rotating scan head with side-facing scan arcs.
-        # The cylindrical housing makes the sensor type clear without the
-        # network/topology meaning of the previous node glyph.
-        painter.drawRoundedRect(QRectF(7, 7, 10, 10), 2.2, 2.2)
-        painter.drawEllipse(QPointF(12, 7), 5, 2.3)
-        painter.drawLine(QPointF(7, 7), QPointF(17, 7))
-        painter.drawEllipse(QPointF(12, 7.2), 1.1, 0.9)
-        painter.drawArc(QRectF(1, 7, 9, 9), -62 * 16, 124 * 16)
-        painter.drawArc(QRectF(14, 7, 9, 9), 118 * 16, 124 * 16)
-        painter.drawLine(QPointF(8, 17), QPointF(16, 17))
+        # A tall rotating cylinder and outward scan arcs, separated from the
+        # housing so they do not merge into its outline at navigation size.
+        painter.drawEllipse(QPointF(12, 6.5), 6, 3.25)
+        painter.drawLine(QPointF(6, 6.5), QPointF(6, 17.5))
+        painter.drawLine(QPointF(18, 6.5), QPointF(18, 17.5))
+        painter.drawArc(QRectF(6, 14, 12, 7), 180 * 16, 180 * 16)
+        painter.drawLine(QPointF(9, 13), QPointF(15, 13))
+        painter.drawArc(QRectF(2.5, 7.5, 6, 10), 118 * 16, 124 * 16)
+        painter.drawArc(QRectF(15.5, 7.5, 6, 10), -62 * 16, 124 * 16)
     else:
         painter.drawRoundedRect(QRectF(3, 3, 18, 18), 2, 2)
         painter.drawLine(8, 3, 8, 21)

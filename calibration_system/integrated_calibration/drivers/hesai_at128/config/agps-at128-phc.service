@@ -1,0 +1,13 @@
+[Unit]
+Description=Follow camera PHC on the AT128 network
+Requires=agps-camera-phc.service
+After=agps-camera-phc.service
+
+[Service]
+# Both PHCs use PTP time. Do not apply another UTC offset here.
+ExecStart=/usr/sbin/phc2sys -s mgbe3_0 -c mgbe2_0 -O 0 -R 4 -u 40 -m
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,8 +1,0 @@
-{
-  "upstream_commit": "1018ecfdf9deda51b91a8a11bd11972a0b159008",
-  "include/common_lib.h": "5176dd458d8cba22e16d717a23254212666c739bdfccd5eaeaa48230b27ae98f",
-  "include/color.h": "a8dca85646b18e26432f453993cf2da8de8e6b6e3184228b9fb92651c4a8f2ef",
-  "src/qr_detect.hpp": "a41a7a32601c3a717683e3e608611338c247146f9be0d7556e59ecb7482d25c0",
-  "src/lidar_detect.hpp": "96461d636acf01f8de7f62851d955226ef26d11f457a86fb4c325920e26ac172",
-  "src/multi_scene.cpp": "252082f1878495db364643369834d2b7c0b33235b106ef587077438dbd32650b"
-}

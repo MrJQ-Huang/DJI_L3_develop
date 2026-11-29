@@ -1,0 +1,22 @@
+{
+  "upstream_commit": "1018ecfdf9deda51b91a8a11bd11972a0b159008",
+  "include/common_lib.h": "5176dd458d8cba22e16d717a23254212666c739bdfccd5eaeaa48230b27ae98f",
+  "include/color.h": "a8dca85646b18e26432f453993cf2da8de8e6b6e3184228b9fb92651c4a8f2ef",
+  "src/qr_detect.hpp": "a41a7a32601c3a717683e3e608611338c247146f9be0d7556e59ecb7482d25c0",
+  "src/lidar_detect.hpp": "96461d636acf01f8de7f62851d955226ef26d11f457a86fb4c325920e26ac172",
+  "src/multi_scene.cpp": "252082f1878495db364643369834d2b7c0b33235b106ef587077438dbd32650b",
+  "local_adaptations": {
+    "src/multi_scene.cpp": "Opt-in use_all_training_records; legacy last-three default and weighted SVD math retained.",
+    "src/lidar_detect.hpp": "Optional QT boundary features, residual duplicate-circle suppression and opt-in orthonormal plane alignment; four-hole geometry checks unchanged."
+  },
+  "generated_sha256": {
+    "qr_detect.hpp": "f3f9e938ed40ba83c6f229b4a8d07a229a478baba6058ac34c1aefac59cb8ce9",
+    "multi_scene.cpp": "409b114f2d17bff5162094ae4d3d7c25ffd90506a5fd90ea8dc71a68a4e7afaa",
+    "lidar_detect.hpp": "99b44db24e6821bcef9eb4f5c689a970622f1e790ce7f33174cabaddb716f461",
+    "color.h": "545d9e4f4ac4c287035718dc33ddd5c85148b3030e058be9aad86c173bdd509c",
+    "common_lib.h": "d376948d15f2f9ad1275655952fca12a3a4c36cdf47c3e8f6f0b9ae0241c73fb"
+  },
+  "adapter_support_sha256": {
+    "plane_alignment.hpp": "a2a349bbc41402f3c93c85469e4ff84aad17648cfc59ca5cb509a57c8d3400fc"
+  }
+}

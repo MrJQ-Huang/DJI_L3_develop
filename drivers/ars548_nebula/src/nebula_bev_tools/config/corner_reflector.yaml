@@ -2,16 +2,18 @@ corner_reflector_detector:
   ros__parameters:
     detection_topic: /continental_detections
     marker_topic: /radar/calibration/corner_reflector
-    # Keep the physical ROI broad; expected_range_m is only an acquisition hint.
+    # Broad search; indoor suppresses geometric wall support and rear clutter.
+    # Confirmed GUI settings override it via config/corner_reflector.local.yaml.
+    detection_mode: indoor
     range_min_m: 0.2
-    range_max_m: 20.0
+    range_max_m: 80.0
     expected_range_m: 0.0
-    expected_range_tolerance_m: 1.5
+    expected_range_tolerance_m: 1.0
     azimuth_min_deg: -60.0
     azimuth_max_deg: 60.0
-    # The reflector centre is mounted close to radar height.
-    elevation_min_deg: -5.0
-    elevation_max_deg: 5.0
+    # The current near-field reflector is about 7.2 degrees above radar height.
+    elevation_min_deg: -12.0
+    elevation_max_deg: 12.0
     min_rcs_dbsm: 0.0
     min_ppv_percent: 50.0
     acquisition_rcs_margin_db: 3.0

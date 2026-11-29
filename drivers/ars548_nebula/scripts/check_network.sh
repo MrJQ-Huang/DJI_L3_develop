@@ -37,18 +37,7 @@ address_line="$(ip -4 -o addr show | awk -v wanted="$host_ip" '{
 }
 
 echo "ARS548 route: $address_line -> $sensor_ip"
-echo "Pinging ARS548 at $sensor_ip (up to 3 attempts)..."
-ping_ok=0
-for _attempt in 1 2 3; do
-  if ping -c 1 -W 1 "$sensor_ip"; then
-    ping_ok=1
-    break
-  fi
-done
-
-if (( ping_ok == 0 )); then
-  echo "ARS548 did not answer any of the ICMP probes." >&2
-  exit 1
-fi
-
-echo "ARS548 network check passed."
+# A GUI with dropped capabilities cannot use raw ICMP. Verify the actual
+# incoming stream instead, with a bounded passive multicast subscription.
+exec /usr/bin/python3 "$(dirname "${BASH_SOURCE[0]}")/probe_udp.py" \
+  --sensor-ip "$sensor_ip" --host-ip "$host_ip" --timeout 3

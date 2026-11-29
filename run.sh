@@ -20,11 +20,11 @@ export MVS_ROOT="$(detect_mvs_root)"
 
 case "${1:-}" in
   probe|snapshot|capture)
-    exec /usr/bin/python3 -m calibration_system.camera.hikrobot_capture "$@"
+    exec /usr/bin/python3 -m calibration_system.integrated_calibration.camera.hikrobot_capture "$@"
     ;;
   preview)
     shift
-    exec /usr/bin/python3 -m calibration_system.camera.live_preview "$@"
+    exec /usr/bin/python3 -m calibration_system.integrated_calibration.camera.live_preview "$@"
     ;;
   gui)
     shift
@@ -32,15 +32,15 @@ case "${1:-}" in
     ;;
   stereo)
     shift
-    exec /usr/bin/python3 -m calibration_system.camera.stereo_calibration "$@"
+    exec /usr/bin/python3 -m calibration_system.integrated_calibration.camera.stereo_calibration "$@"
     ;;
   calibrate)
     shift
-    exec /usr/bin/python3 -m calibration_system.camera.intrinsic_calibration "$@"
+    exec /usr/bin/python3 -m calibration_system.integrated_calibration.camera.intrinsic_calibration "$@"
     ;;
   distance)
     shift
-    exec /usr/bin/python3 -m calibration_system.camera.board_distance "$@"
+    exec /usr/bin/python3 -m calibration_system.integrated_calibration.camera.board_distance "$@"
     ;;
   mvs)
     shift

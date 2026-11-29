@@ -1,0 +1,3 @@
+# Extra package added to the pinned agps base image. No Python/ROS package upgrades.
+fonts-noto-cjk=1:20220127+repack1-1
+# Full inherited dependency versions and font .deb SHA-256: scripts/perception/gui-dependencies.json

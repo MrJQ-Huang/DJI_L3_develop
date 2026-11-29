@@ -1,0 +1,15 @@
+ARG GUI_BASE_IMAGE=agps@sha256:55e9f65bae57019f159f1a2487620f0e11df136dc072bccbf5b7bdabbea0f932
+FROM ${GUI_BASE_IMAGE}
+USER root
+ENV LD_LIBRARY_PATH=/opt/MVS/lib/aarch64
+COPY gui_environment.py gui-dependencies.json fonts.deb /opt/perception-gui/
+# Offline, pinned font plus startup MVS search path. Base Python/ROS packages stay intact.
+RUN PERCEPTION_GUI_IMAGE_BUILD=1 python3 /opt/perception-gui/gui_environment.py --install \
+      --font-deb /opt/perception-gui/fonts.deb \
+      --output /opt/perception-gui/environment-check.json \
+      --render /opt/perception-gui/font-probe.png \
+    && printf '%s\n' /opt/MVS/lib/aarch64 > /etc/ld.so.conf.d/zz-perception-mvs.conf \
+    && rm /opt/perception-gui/fonts.deb
+LABEL org.agps.perception.base="agps@sha256:55e9f65bae57019f159f1a2487620f0e11df136dc072bccbf5b7bdabbea0f932"
+LABEL org.agps.perception.fonts="fonts-noto-cjk=1:20220127+repack1-1"
+# Container creation, mounts, DISPLAY and process launch are owned by launch_perception_gui.sh.

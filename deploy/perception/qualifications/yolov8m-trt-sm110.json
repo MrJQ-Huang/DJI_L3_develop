@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "accepted": true,
+  "python": "/home/agpc/Desktop/agps-perception-v1/data/perception/environments/trt-fp16/bin/python",
+  "config": "/home/agpc/Desktop/agps-perception-v1/deploy/perception/configs/yolo-trt-fp16.json",
+  "config_sha256": "3aed106cfb707dc89dfdf9ce4b57cc8ede0dd53ed54d989a9e40e4d7743d4bb9",
+  "pipeline_profile": {
+    "version": 1,
+    "transport": "npy",
+    "direct_sources": true,
+    "max_inflight": 4
+  },
+  "scope": "YOLO recorded-image regression and latency qualification; not independent accuracy qualification",
+  "evidence": {
+    "package_regression": "/home/agpc/Desktop/agps-perception-v1/data/perception/verification/optimization-20261113/package-backend-smoke.json",
+    "engine_comparison": "/home/agpc/Desktop/agps-perception-v1/data/perception/experiments/20261113-tensorrt-sidecar/comparison.json",
+    "live_candidate": "/home/agpc/Desktop/agps-perception-v1/data/perception/verification/optimization-20261113/trt-file-four",
+    "protected_file_audit": "/home/agpc/Desktop/agps-perception-v1/data/perception/verification/optimization-20261113/protected-file-audit.json"
+  },
+  "limitations": [
+    "Sequential live measurements have differing target counts",
+    "10 FPS per camera not achieved",
+    "BEVFusion numerical and transport selection retained"
+  ]
+}

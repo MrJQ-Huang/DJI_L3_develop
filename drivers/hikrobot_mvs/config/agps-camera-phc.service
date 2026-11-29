@@ -1,0 +1,12 @@
+[Unit]
+Description=Discipline camera PHC from host system clock
+Requires=agps-camera-ptp.service
+After=agps-camera-ptp.service
+
+[Service]
+ExecStart=/usr/sbin/phc2sys -s CLOCK_REALTIME -c mgbe3_0 -w -z /run/agps-camera-ptp -R 4 -u 40 -m
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

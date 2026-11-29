@@ -1,0 +1,13 @@
+# Build context: data/bev/artifacts/runtime-trt-package (explicit staged copies).
+# No dependency resolution or change to the original BEV/YOLO environments.
+ARG BASE_IMAGE=agps-bev-lcl:runtime-20261105
+FROM ${BASE_IMAGE}
+USER root
+COPY python/ /opt/bev-trt/python/
+COPY native/ /opt/bev-trt/lib/
+COPY manifest.json /opt/bev-trt/manifest.json
+ENV PYTHONPATH=/workspace:/opt/bev-trt/python
+ENV LD_LIBRARY_PATH=/opt/bev-trt/lib
+LABEL org.agps.role="isolated-bev-lcl-tensorrt" org.agps.tensorrt="10.16.2.10"
+USER bev
+WORKDIR /workspace

@@ -1,0 +1,28 @@
+{
+  "fusion_enabled": true,
+  "calibration_session": "/home/agpc/Desktop/agps-perception-v1/data/calibration_integrated/sessions/rig10_dual_lidar_20261029_094139_071969",
+  "lidar_runtime_dir": "/home/agpc/Desktop/agps-perception-v1/data/perception/runtime/clouds",
+  "classes": [
+    0,
+    1,
+    2,
+    3,
+    5,
+    7
+  ],
+  "conf": 0.3,
+  "model": "/home/agpc/Desktop/agps-perception-v1/data/perception/models/yolov8m.pt",
+  "imgsz": 960,
+  "half": true,
+  "backend": "calibration_system.perception.backends.tensorrt_yolo:TensorRTYoloBackend",
+  "tensorrt_manifest": "/home/agpc/Desktop/agps-perception-v1/data/perception/models/tensorrt/yolov8m-608x960-b1/manifest.json",
+  "request_wakeup": "inotify",
+  "batch_size": 1,
+  "async_fusion": false,
+  "device": "0",
+  "rect": true,
+  "iou": 0.7,
+  "max_det": 300,
+  "tracking": true,
+  "fusion_workers": 1
+}

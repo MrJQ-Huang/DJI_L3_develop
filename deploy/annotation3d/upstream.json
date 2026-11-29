@@ -1,0 +1,8 @@
+{
+  "repository": "https://github.com/naurril/SUSTechPOINTS.git",
+  "commit": "50fa18871a6d46507ff9057175669235885f79f9",
+  "license": "GPL-3.0",
+  "license_path": "data/annotation3d/tools/SUSTechPOINTS/LICENSE",
+  "python_runtime": "stdlib only; no CherryPy, TensorFlow, Torch or model download",
+  "browser_tensorflow_backend": "cpu"
+}

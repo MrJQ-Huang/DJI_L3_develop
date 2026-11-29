@@ -1,0 +1,21 @@
+{
+  "schema": "bevfusion-native-full-head-config-v1",
+  "seed": 3407,
+  "steps": 100,
+  "learning_rate": 0.0001,
+  "weight_decay": 0.01,
+  "amp": true,
+  "amp_dtype": "float16",
+  "initial_scale": 128.0,
+  "gradient_clip": 5.0,
+  "trainable_patterns": ["bbox_head.*"],
+  "checkpoint_interval": 50,
+  "device": "cuda:0",
+  "spatial_shape": [7, 9, 11],
+  "minimum_train_frames": 8,
+  "minimum_validation_frames": 4,
+  "source_commit": "fe25f7a51d36e3702f961e198894580d83c4387b",
+  "runtime_image": "agps-bevfusion:runtime-20261110",
+  "source_dir": "data/bevfusion/workspaces/mmdetection3d",
+  "model_manifest": "data/bevfusion/artifacts/model-manifest.json"
+}

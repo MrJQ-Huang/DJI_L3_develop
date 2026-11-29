@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "scope": "offline_bevfusion_L_pedestrian_final_classifier_row_only",
+  "training_min_reviewed_frames": 8,
+  "historical_validation_min_reviewed_frames": 4,
+  "seed": 3407,
+  "fit_steps": 120,
+  "diagnostic_steps": 10,
+  "learning_rate": 0.001,
+  "distillation_weight": 1.0,
+  "l2_weight": 0.1,
+  "evaluation_display_threshold": 0.3,
+  "changes_geometry": false,
+  "automatic_deployment": false,
+  "historical_validation_is_independent": false
+}

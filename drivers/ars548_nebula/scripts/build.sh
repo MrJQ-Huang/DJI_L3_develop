@@ -14,6 +14,7 @@ cd "$workspace"
 colcon build --symlink-install --packages-up-to nebula_continental nebula_bev_tools \
   --cmake-clean-cache --cmake-args \
   -DCMAKE_BUILD_TYPE=Release \
+  -DBUILD_TESTING=OFF \
   -DPython3_EXECUTABLE=/usr/bin/python3 \
   -DCMAKE_FIND_USE_PACKAGE_REGISTRY=FALSE
 

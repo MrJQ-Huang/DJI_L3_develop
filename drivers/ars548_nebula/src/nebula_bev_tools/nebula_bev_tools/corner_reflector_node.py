@@ -2,6 +2,7 @@
 """Track a high-quality ARS548 corner-reflector candidate in an ROI."""
 
 from math import degrees, dist, isfinite
+import json
 
 from continental_msgs.msg import ContinentalArs548DetectionList
 from geometry_msgs.msg import Point
@@ -14,10 +15,13 @@ from std_srvs.srv import Trigger
 from visualization_msgs.msg import Marker, MarkerArray
 
 from nebula_bev_tools.adapters import nebula_detection_list
+from nebula_bev_tools.reflector_candidates import rank_candidates
 
 
 class CornerReflectorNode(Node):
     """Select a stable high-quality detection and publish RViz markers."""
+
+    ACQUISITION_FRAMES = 3
 
     def __init__(self):
         super().__init__('corner_reflector_detector')
@@ -36,6 +40,9 @@ class CornerReflectorNode(Node):
         self._last_log_ns = 0
         self._last_selection_warning_ns = 0
         self._tracked_position = None
+        self._track_id = 0
+        self._pending_position = None
+        self._pending_frames = 0
         self._missed_frames = 0
         self.add_on_set_parameters_callback(self._update_filter_parameters)
         expected = (
@@ -53,18 +60,19 @@ class CornerReflectorNode(Node):
         parameters = {
             'detection_topic': '/continental_detections',
             'marker_topic': '/radar/calibration/corner_reflector',
+            'detection_mode': 'indoor',
             'range_min_m': 0.2,
-            'range_max_m': 20.0,
-            # Zero disables the range prior; the detector then prefers the
-            # nearest candidate among detections with comparable signal quality.
+            'range_max_m': 80.0,
+            # Zero disables the optional range prior; mode-specific ranking
+            # then chooses the strongest surviving candidate.
             'expected_range_m': 0.0,
-            'expected_range_tolerance_m': 1.5,
+            'expected_range_tolerance_m': 1.0,
             'azimuth_min_deg': -60.0,
             'azimuth_max_deg': 60.0,
-            'elevation_min_deg': -5.0,
-            'elevation_max_deg': 5.0,
+            'elevation_min_deg': -12.0,
+            'elevation_max_deg': 12.0,
             'min_rcs_dbsm': 0.0,
-            'min_ppv_percent': 80.0,
+            'min_ppv_percent': 50.0,
             'acquisition_rcs_margin_db': 3.0,
             'acquisition_ppv_margin_percent': 15.0,
             'require_valid_detection': True,
@@ -83,6 +91,9 @@ class CornerReflectorNode(Node):
 
         self._detection_topic = str(value('detection_topic'))
         self._marker_topic = str(value('marker_topic'))
+        self._mode = str(value('detection_mode'))
+        if self._mode not in ('indoor', 'outdoor'):
+            raise ValueError('detection_mode must be indoor or outdoor')
         self._range_min = float(value('range_min_m'))
         self._range_max = float(value('range_max_m'))
         self._expected_range = float(value('expected_range_m'))
@@ -108,24 +119,33 @@ class CornerReflectorNode(Node):
     def _callback(self, message):
         detections = nebula_detection_list(
             message, apply_alignment_correction=self._apply_alignment)
-        candidates = [item for item in detections if self._accept(item)]
+        scene = [item for item in detections if self._in_roi(item)]
+        candidates, suppression = rank_candidates(
+            [item for item in scene if self._accept(item)], scene, self._mode)
         markers = MarkerArray()
         delete_all = Marker()
         delete_all.action = Marker.DELETEALL
         markers.markers.append(delete_all)
+        target = None
         if candidates:
             target = self._select_target(candidates)
             if target is not None:
                 markers.markers.extend(self._target_markers(message, target))
                 self._log_target(target)
-        elif self._tracked_position is not None:
-            self._missed_frames += 1
-            if self._missed_frames >= self._reacquire_after_missed:
-                self._tracked_position = None
+        else:
+            self._pending_position = None
+            self._pending_frames = 0
+            if self._tracked_position is not None:
+                self._missed_frames += 1
+                if self._missed_frames >= self._reacquire_after_missed:
+                    self._tracked_position = None
+        markers.markers.append(self._candidate_marker(message, candidates, target, suppression))
         self._publisher.publish(markers)
 
     def _reacquire(self, _request, response):
         self._tracked_position = None
+        self._pending_position = None
+        self._pending_frames = 0
         self._missed_frames = 0
         response.success = True
         response.message = 'Tracking lock cleared; the next frame will reacquire.'
@@ -134,6 +154,9 @@ class CornerReflectorNode(Node):
 
     def _update_filter_parameters(self, parameters):
         values = {parameter.name: parameter.value for parameter in parameters}
+        mode = values.get('detection_mode', self._mode)
+        if mode not in ('indoor', 'outdoor'):
+            return SetParametersResult(successful=False, reason='unknown detection_mode')
         range_min = float(values.get('range_min_m', self._range_min))
         range_max = float(values.get('range_max_m', self._range_max))
         expected_range = float(
@@ -191,6 +214,8 @@ class CornerReflectorNode(Node):
         self._elevation_max = elevation_max
         self._min_rcs = min_rcs
         self._min_ppv = ppv / 100.0
+        self._mode = mode
+        self._require_valid = bool(values.get('require_valid_detection', self._require_valid))
         self._acquisition_rcs_margin = rcs_margin
         self._acquisition_ppv_margin = ppv_margin / 100.0
         if any(name in values for name in (
@@ -198,8 +223,10 @@ class CornerReflectorNode(Node):
                 'expected_range_tolerance_m', 'azimuth_min_deg',
                 'azimuth_max_deg', 'elevation_min_deg',
                 'elevation_max_deg', 'min_rcs_dbsm', 'min_ppv_percent',
-                'require_valid_detection')):
+                'require_valid_detection', 'detection_mode')):
             self._tracked_position = None
+            self._pending_position = None
+            self._pending_frames = 0
             self._missed_frames = 0
         expected = (
             f'{self._expected_range:.2f} +/- {self._expected_tolerance:.2f} m'
@@ -211,6 +238,7 @@ class CornerReflectorNode(Node):
         return SetParametersResult(successful=True)
 
     def _select_target(self, candidates):
+        best = self._select_acquisition_target(candidates)
         if self._tracked_position is not None:
             nearby = [
                 item for item in candidates
@@ -218,23 +246,45 @@ class CornerReflectorNode(Node):
                 self._tracking_gate
             ]
             if nearby:
+                # Single-reflector calibration: preserve spatial identity.
+                # A brighter wall outside the gate is not evidence that the
+                # tracked reflector moved. Release only after actual misses
+                # or an explicit reacquire/filter change.
                 target = min(
                     nearby,
                     key=lambda item: dist(
                         item.position_xyz, self._tracked_position),
                 )
+                self._pending_position = None
+                self._pending_frames = 0
                 self._tracked_position = target.position_xyz
                 self._missed_frames = 0
                 return target
+            else:
+                self._missed_frames += 1
+                confirmed = self._confirm_acquisition(best)
+                if self._missed_frames < self._reacquire_after_missed or not confirmed:
+                    return None
 
-            self._missed_frames += 1
-            if self._missed_frames < self._reacquire_after_missed:
-                return None
+        elif not self._confirm_acquisition(best):
+            return None
 
-        target = self._select_acquisition_target(candidates)
+        target = best
+        self._track_id += 1
         self._tracked_position = target.position_xyz
         self._missed_frames = 0
+        self._pending_position = None
+        self._pending_frames = 0
         return target
+
+    def _confirm_acquisition(self, target):
+        if (self._pending_position is not None and
+                dist(target.position_xyz, self._pending_position) <= self._tracking_gate):
+            self._pending_frames += 1
+        else:
+            self._pending_frames = 1
+        self._pending_position = target.position_xyz
+        return self._pending_frames >= self.ACQUISITION_FRAMES
 
     def _select_acquisition_target(self, candidates):
         """Acquire a target without making one distance a permanent lock."""
@@ -250,29 +300,7 @@ class CornerReflectorNode(Node):
             else:
                 self._log_range_hint_miss()
 
-        best_rcs = max(item.rcs_dbsm for item in pool)
-        best_confidence = max(
-            item.confidence if item.confidence is not None else 0.0
-            for item in pool
-        )
-        competitive = [
-            item for item in pool
-            if item.rcs_dbsm >= best_rcs - self._acquisition_rcs_margin and
-            (item.confidence if item.confidence is not None else 0.0) >=
-            best_confidence - self._acquisition_ppv_margin
-        ]
-        if not competitive:
-            competitive = pool
-
-        def preference(item):
-            range_distance = (
-                abs(item.range_m - self._expected_range)
-                if self._expected_range > 0.0 else item.range_m
-            )
-            confidence = item.confidence if item.confidence is not None else 0.0
-            return range_distance, -item.rcs_dbsm, -confidence
-
-        return min(competitive, key=preference)
+        return min(pool, key=lambda item: (-item.rcs_dbsm, -(item.confidence or 0), item.range_m))
 
     def _log_range_hint_miss(self):
         now_ns = self.get_clock().now().nanoseconds
@@ -290,12 +318,40 @@ class CornerReflectorNode(Node):
             (not self._require_valid or detection.invalid_flags == 0) and
             confidence is not None and confidence >= self._min_ppv and
             detection.rcs_dbsm >= self._min_rcs and
+            self._in_roi(detection)
+        )
+
+    def _in_roi(self, detection):
+        return (
+            all(isfinite(value) for value in (*detection.position_xyz, detection.range_m,
+                                              detection.azimuth_rad, detection.elevation_rad)) and
             self._range_min <= detection.range_m <= self._range_max and
             self._azimuth_min <= degrees(detection.azimuth_rad) <=
             self._azimuth_max and
             self._elevation_min <= degrees(detection.elevation_rad) <=
             self._elevation_max
         )
+
+    def _candidate_marker(self, message, candidates, target, suppression):
+        marker = Marker()
+        marker.header = message.header
+        if not marker.header.frame_id:
+            marker.header.frame_id = 'continental'
+        marker.ns = 'corner_reflector_candidates'
+        marker.id = 0
+        marker.type = Marker.SPHERE_LIST
+        marker.action = Marker.ADD
+        marker.pose.orientation.w = 1.0
+        marker.scale.x = marker.scale.y = marker.scale.z = self._diameter * .6
+        marker.color.r, marker.color.g, marker.color.b, marker.color.a = 1.0, .05, .05, 1.0
+        marker.points = [Point(x=p.position_xyz[0], y=p.position_xyz[1], z=p.position_xyz[2])
+                         for p in candidates]
+        marker.lifetime = self._marker_lifetime()
+        # SPHERE_LIST ignores text visually; carry structured bridge metadata
+        # here without adding another visible caption to the point cloud.
+        marker.text = json.dumps(dict(mode=self._mode, track_id=self._track_id if target else None,
+                                      **suppression))
+        return marker
 
     def _target_markers(self, message, target):
         header = message.header

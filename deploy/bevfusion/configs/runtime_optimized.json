@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "source_dir": "../../../data/bevfusion/workspaces/mmdetection3d",
+  "model_manifest": "../../../data/bevfusion/artifacts/model-manifest.json",
+  "geometry_profile": "../../../data/bevfusion/geometry/at128_trial/profile.json",
+  "calibration_session": "../../../data/calibration_integrated/sessions/rig10_dual_lidar_20261029_094139_071969",
+  "runtime_dir": "../../../data/bevfusion/runtime",
+  "exchange": "../../../data/bevfusion/runtime/frames",
+  "clouds": "../../../data/perception/runtime/clouds",
+  "recording_root": "../../../data/bev/recordings/walking__present__operator-walking-20261105__20261105T114821.903127Z__0656da0a",
+  "lidar_id": "AT128",
+  "device": "cuda:0",
+  "model_id": "bevfusion_nuscenes",
+  "cl_enabled": true,
+  "cl_validation_manifest": "../../../data/bevfusion/artifacts/cl-front-20261110/admission.json",
+  "cl_image_policy": "width_bottom",
+  "cl_static_geometry_cache": false,
+  "runtime_optimization_manifest": "../../../data/bevfusion/artifacts/runtime-optimization-20261110/admission.json"
+}

@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "runtime_dir": "../../../data/bev/runtime",
+  "exchange": "../../../data/bev/runtime/frames",
+  "clouds": "../../../data/perception/runtime/clouds",
+  "bundle_dir": "../../../data/bev/workspaces/20261105/bev_vehicle_bundle",
+  "calibration_session": "../../../data/calibration_integrated/sessions/rig10_dual_lidar_20261029_094139_071969",
+  "geometry_profile": "../../../data/bev/geometry/front_at128_trial/profile.json",
+  "lidar_id": "AT128",
+  "device": "cuda:0",
+  "image_engine_manifest": "../../../data/bev/artifacts/engines/image-cnn-fp32-phase2/manifest.json",
+  "image_engine_required": false,
+  "latest_successor": false,
+  "model_adapter_manifest": "../../../data/bev/artifacts/adapters/pedestrian-weak2d-20261110/manifest.json"
+}

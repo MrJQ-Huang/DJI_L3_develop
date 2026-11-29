@@ -1,0 +1,4 @@
+# Runtime intentionally uses only Python's standard library, in .venv-annotation3d.
+# Official front-end dependencies (Three.js / TensorFlow.js) are vendored in the
+# pinned upstream checkout. TensorFlow.js is forced to CPU before editor import.
+# Do NOT install upstream requirement.txt: it imports GPU auto-annotation models.

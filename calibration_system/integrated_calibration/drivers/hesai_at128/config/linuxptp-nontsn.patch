@@ -1,0 +1,29 @@
+--- a/port.c
++++ b/port.c
+@@ -2280,21 +2280,11 @@
+ 		p->delayMechanism = DM_P2P;
+ 		port_set_delay_tmo(p);
+ 	}
+-	if (p->peer_portid_valid) {
+-		if (!pid_eq(&p->peer_portid, &m->header.sourcePortIdentity)) {
+-			pr_err("%s: received pdelay_req msg with "
+-				"unexpected peer port id %s",
+-				p->log_name,
+-				pid2str(&m->header.sourcePortIdentity));
+-			p->peer_portid_valid = 0;
+-			port_capable(p);
+-		}
+-	} else {
+-		p->peer_portid_valid = 1;
+-		p->peer_portid = m->header.sourcePortIdentity;
+-		pr_debug("%s: peer port id set to %s", p->log_name,
+-			pid2str(&p->peer_portid));
+-	}
++	/* Hesai Non-TSN master: multiple sensors share an ordinary switch.
++	 * This dedicated build must not be used as a P2P slave or boundary clock.
++	 */
++	p->peer_portid_valid = 1;
++	p->peer_portid = m->header.sourcePortIdentity;
+ 
+ 	rsp = msg_allocate();
+ 	if (!rsp) {

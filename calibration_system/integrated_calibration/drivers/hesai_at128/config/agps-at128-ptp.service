@@ -1,0 +1,13 @@
+[Unit]
+Description=AGPS AT128P Non-TSN gPTP master
+Wants=network-online.target
+Requires=agps-at128-phc.service
+After=network-online.target agps-at128-phc.service
+
+[Service]
+ExecStart=/usr/local/libexec/agps-ptp4l-at128 -f /etc/linuxptp/agps-at128.conf -m
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

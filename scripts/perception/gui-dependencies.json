@@ -1,0 +1,31 @@
+{
+  "base_image": "agps@sha256:55e9f65bae57019f159f1a2487620f0e11df136dc072bccbf5b7bdabbea0f932",
+  "base_image_tag": "agps:ros2-humble-ubuntu22.04",
+  "base_image_id": "sha256:55e9f65bae57019f159f1a2487620f0e11df136dc072bccbf5b7bdabbea0f932",
+  "architecture": "aarch64",
+  "python": "3.10",
+  "ubuntu": "22.04",
+  "packages": {
+    "fontconfig": "2.13.1-4.2ubuntu5",
+    "libegl1": "1.4.0-1",
+    "libgl1": "1.4.0-1",
+    "libxcb-xinerama0": "1.14-3ubuntu3",
+    "libxkbcommon-x11-0": "1.4.0-1",
+    "libqt5gui5": "5.15.3+dfsg-2ubuntu0.2",
+    "libqt5widgets5": "5.15.3+dfsg-2ubuntu0.2",
+    "python3-numpy": "1:1.21.5-1ubuntu22.04.1",
+    "python3-opencv": "4.5.4+dfsg-9ubuntu4",
+    "python3-pil": "9.0.1-1ubuntu0.5",
+    "python3-pyqt5": "5.15.6+dfsg-1ubuntu3",
+    "python3-scipy": "1.8.0-1exp2ubuntu1",
+    "fonts-noto-cjk": "1:20220127+repack1-1"
+  },
+  "font_deb": {
+    "filename": "fonts-noto-cjk_20220127+repack1-1_all.deb",
+    "url": "https://ports.ubuntu.com/ubuntu-ports/pool/main/f/fonts-noto-cjk/fonts-noto-cjk_20220127+repack1-1_all.deb",
+    "sha256": "e804b3474a79bd70d5f03f590e2d06dbc5ce17f48be7cfaf6c48086471edd5be",
+    "license": "SIL Open Font License 1.1; see /usr/share/doc/fonts-noto-cjk/copyright"
+  },
+  "font_family": "Noto Sans CJK SC",
+  "sample_text": "空地感知联合调试系统 相机 雷达 标定 行人 公交车 距离未知 无点云 启动 停止"
+}

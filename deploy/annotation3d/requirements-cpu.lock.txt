@@ -1,0 +1,4 @@
+# Offline dataset geometry/export only. GPU teachers keep their existing isolated environments.
+numpy==1.26.4
+scipy==1.11.4
+opencv-python-headless==4.8.0.76

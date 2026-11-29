@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "source": "user_statement_2026-11-05",
+  "height_m": 1.82,
+  "height_precision": "approximate",
+  "heading": "vehicle_forward",
+  "lateral_location": "vehicle_center",
+  "longitudinal_location": "above_front_windshield",
+  "surveyed_vehicle_base_transform": false
+}
