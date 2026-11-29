@@ -43,6 +43,7 @@ from calibration_system.radar.calibration import (
 from calibration_system.radar.view import RadarPointCloudView, RadarRangePanel
 from calibration_system.radar.filter_controls import CornerFilterControls
 from calibration_system.radar.filter_store import filter_settings_path
+from calibration_system.air_ground.page import AirGroundPage
 from calibration_system.ui.components import (
     Panel, SectionHeader, SharedLogPanel, SharedLogProxy, StatusChip, ViewportLayout,
     configure_readout)
@@ -59,8 +60,9 @@ PAGE_CAMERA = 1
 PAGE_RADAR = 2
 PAGE_LIDAR = 3
 PAGE_CAM_LIDAR = 4
-NAVIGATION_ORDER = (PAGE_OVERVIEW, PAGE_CAMERA, PAGE_LIDAR, PAGE_RADAR, PAGE_CAM_LIDAR)
-PAGE_LABELS = ("总览", "相机调试", "毫米波雷达", "激光雷达", "联合标定")
+PAGE_AIR_GROUND = 5
+NAVIGATION_ORDER = (PAGE_OVERVIEW, PAGE_CAMERA, PAGE_LIDAR, PAGE_RADAR, PAGE_CAM_LIDAR, PAGE_AIR_GROUND)
+PAGE_LABELS = ("总览", "相机调试", "毫米波雷达", "激光雷达", "联合标定", "空地协同")
 MAX_CAMERA_STREAMS = BOUND_CAMERA_COUNT
 MAX_UNBOUND_STREAMS = UNBOUND_CAMERA_SLOTS
 
@@ -705,6 +707,8 @@ class JointCalibrationWindow(QMainWindow):
         top_layout.addWidget(self.camera_chip)
         top_layout.addWidget(self.lidar_chip)
         top_layout.addWidget(self.radar_chip)
+        self.uav_chip = StatusChip("UAV", "未连接", top_bar, "uav")
+        top_layout.addWidget(self.uav_chip)
         shell_layout.addWidget(top_bar)
 
         body = QWidget(shell)
@@ -817,6 +821,18 @@ class JointCalibrationWindow(QMainWindow):
             except (ValueError, OSError, RuntimeError) as exc:
                 for page in self.lidar_pages.values():
                     page.fusion_state.setText('测距点云配置失败：' + str(exc))
+        self._air_ground_start_session = getattr(args, 'integrated_session', None)
+        session_path = (self.cam_lidar_page.session.path if self.cam_lidar_page.session
+                        else self._air_ground_start_session)
+        self.air_ground_page = AirGroundPage(
+            self.overview_page._perception_runtime, session_path,
+            getattr(args, "air_ground_xsim", None), getattr(args, "air_ground_bev", None),
+            self, raw_frame=self._air_ground_raw_frame)
+        self.air_ground_page.state_changed.connect(self.uav_chip.set_state)
+        self.air_ground_page.layout_requested.connect(self._air_ground_layout)
+        self.air_ground_page.vehicle_requested.connect(self._air_ground_lidar)
+        self.air_ground_page.perception_requested.connect(self.overview_page.perception_toggle.click)
+        self.pages.addWidget(_page_scroll_container(self.air_ground_page))
         content_layout.addWidget(self.pages, 1)
         self.shared_log_panel = SharedLogPanel(self.log_bus, content)
         content_layout.addWidget(self.shared_log_panel, 0)
@@ -871,6 +887,12 @@ class JointCalibrationWindow(QMainWindow):
             for camera, ref in self.cam_lidar_page.session.data["intrinsics"].items():
                 self.camera_intrinsics_paths[self.cam_lidar_page.session.data["cameras"][camera]] = self.cam_lidar_page.session.resolve(ref)
         self.show_page(PAGE_OVERVIEW)
+        replay = getattr(args, "air_ground_replay", None)
+        if replay is not None:
+            from calibration_system.air_ground.recorder import ReplayUavClient
+
+            self.air_ground_page.runtime.command("connect", ReplayUavClient(replay))
+            self.show_page(PAGE_AIR_GROUND)
 
         for combo in (self.camera_combo, self.secondary_camera_combo):
             combo.currentIndexChanged.connect(self.update_controls)
@@ -1236,20 +1258,26 @@ class JointCalibrationWindow(QMainWindow):
                 self.request_camera_discovery()
         elif index == PAGE_CAM_LIDAR:
             self.cam_lidar_page.request_lidar_discovery()
+        elif index == PAGE_AIR_GROUND:
+            coordinator = self.air_ground_page.runtime
+            coordinator.command("runtime", self.overview_page._perception_runtime)
+            session = self.cam_lidar_page.session
+            coordinator.command("update_session", session.path if session else self._air_ground_start_session)
         QTimer.singleShot(0, self._apply_camera_controls_layout)
         titles = (
             "系统总览", "相机调试与采集", "ARS548 毫米波雷达",
-            "激光雷达", "联合标定")
+            "激光雷达", "联合标定", "空地协同")
         subtitles = (
             "十路相机同屏预览 · 双击画面进入相机工作台",
             "左右相机预览、目标识别参数与普通图片采集；标定请进入联合标定",
             "角反检测、参考点管理与雷达到联合坐标系外参求解",
             "禾赛 AT128 / QT128 点云采集、预览与设备端进程控制",
             "十相机内参、相机间外参、AT128/QT128联合标定、验证与导出",
+            "车端全局点云、车机双视角与融合目标",
         )
         self.page_title.setText(titles[index])
         self.page_subtitle.setText(subtitles[index])
-        page_names = ("overview", "camera", "radar", "lidar", "cam_lidar")
+        page_names = ("overview", "camera", "radar", "lidar", "cam_lidar", "air_ground")
         self.page_title.setProperty("page", page_names[index])
         self.page_kicker.setProperty("page", page_names[index])
         for widget in (self.page_title, self.page_kicker):
@@ -1258,6 +1286,48 @@ class JointCalibrationWindow(QMainWindow):
             widget.update()
         for page, button in enumerate(self.page_buttons):
             button.setChecked(page == index)
+
+    def _air_ground_raw_frame(self, camera):
+        slot = int(camera[3:]) - 1
+        serial = self.overview_page._slot_serials[slot]
+        packet = self.overview_page._raw_frames.get(serial)
+        if packet is not None and time.monotonic() - packet[1] <= .5:
+            return packet[0]
+        return None
+
+    def _air_ground_lidar(self, name):
+        from calibration_system.xsim_pointpillars.gui_runtime import driver_port_in_use
+
+        page = self.lidar_pages[name]
+        if page.controller.active:
+            page.controller.stop()
+        elif driver_port_in_use() or name in self.air_ground_page.runtime.latest.read().vehicle.available:
+            self.set_status("AT128 已由现有进程采集，空地协同读取完整帧交换")
+        else:
+            session = self.cam_lidar_page.session
+            session_path = session.path if session else self._air_ground_start_session
+            if not page._fusion and session_path:
+                try:
+                    page.configure_fusion(session_path, self.overview_page._perception_runtime)
+                except (OSError, ValueError, RuntimeError) as failure:
+                    self.set_status(str(failure))
+                    return
+            if page._fusion:
+                page.start()
+            else:
+                self.set_status("请先在联合标定中选择 AT128 授权会话")
+
+    def _air_ground_layout(self, fullscreen):
+        if fullscreen:
+            self._air_ground_ui_before = self.sidebar_toggle_button.isChecked(), self.shared_log_panel.isVisible()
+            if not self.sidebar_toggle_button.isChecked():
+                self.sidebar_toggle_button.click()
+            self.shared_log_panel.hide()
+        else:
+            sidebar, logs = getattr(self, "_air_ground_ui_before", (False, True))
+            if self.sidebar_toggle_button.isChecked() != sidebar:
+                self.sidebar_toggle_button.click()
+            self.shared_log_panel.setVisible(logs)
 
     def open_detection_debug(self):
         self.show_page(PAGE_CAMERA)
@@ -2844,6 +2914,7 @@ class JointCalibrationWindow(QMainWindow):
             event.ignore()
             self._close_retry_timer.start(50)
             return
+        self.air_ground_page.shutdown()
         self.overview_page.shutdown_perception()
         self._sensor_start_timer.stop()
         self._sensor_start_queue.clear()
@@ -2890,6 +2961,9 @@ class JointCalibrationWindow(QMainWindow):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--integrated-session", type=Path, help="集成系统自己的标定会话目录")
+    parser.add_argument("--air-ground-replay", type=Path, help="打开双端离线录制")
+    parser.add_argument("--air-ground-xsim", type=Path, help="读取现有 XSIM predictions.jsonl")
+    parser.add_argument("--air-ground-bev", type=Path, help="读取具有 AT128 帧外参的 BEV result.json")
     parser.add_argument("--serial", help="initial camera serial number")
     parser.add_argument("--output-dir", type=Path, help="initial image folder; can be changed in GUI")
     parser.add_argument("--intrinsics", type=Path, help="initial intrinsics JSON; can be changed in GUI")

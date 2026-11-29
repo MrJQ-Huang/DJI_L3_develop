@@ -53,16 +53,35 @@ authority="${XAUTHORITY:-$HOME/.Xauthority}"
 sdk_path="$(readlink -f "$project_root/calibration_system/integrated_calibration/drivers/hesai_at128/SDK")"
 [[ -d "$sdk_path" ]] || { echo '请先运行 scripts/prepare_hesai_sdk.sh 准备固定版本SDK。' >&2; exit 1; }
 [[ -n "${DISPLAY:-}" && -r "$authority" ]] || { echo '请从桌面终端启动（需要DISPLAY/Xauthority）' >&2; exit 1; }
+ssh_mount=()
+if [[ -n "${AIR_GROUND_SSH_DIR:-}" ]]; then
+  air_ground_ssh="$(realpath -e "$AIR_GROUND_SSH_DIR")"
+  case "$air_ground_ssh" in
+    "$project_root"|"$project_root"/*) echo '空地协同 SSH 目录必须在工作区外。' >&2; exit 1 ;;
+  esac
+  [[ -r "$air_ground_ssh/p450_thor_ed25519" && -r "$air_ground_ssh/known_hosts" ]] || {
+    echo '空地协同 SSH 目录需要 p450_thor_ed25519 和 known_hosts。' >&2; exit 1;
+  }
+  ssh_mount=(--mount "type=bind,src=$air_ground_ssh,dst=/run/air-ground-ssh,readonly")
+  export AIR_GROUND_SSH_KEY=/run/air-ground-ssh/p450_thor_ed25519
+  export AIR_GROUND_KNOWN_HOSTS=/run/air-ground-ssh/known_hosts
+fi
 if docker inspect "$container_name" >/dev/null 2>&1; then
   mounted="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/workspace"}}{{.Source}}{{end}}{{end}}' "$container_name")"
   [[ "$mounted" == "$project_root" ]] || { echo '已有感知容器对应其他代码目录，请使用其启动脚本或先手动移除已停止的容器。' >&2; exit 1; }
+  if ((${#ssh_mount[@]})); then
+    mounted_ssh="$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/run/air-ground-ssh"}}{{.Source}}:{{.RW}}{{end}}{{end}}' "$container_name")"
+    [[ "$mounted_ssh" == "$air_ground_ssh:false" ]] || {
+      echo '现有 GUI 容器缺少指定的只读空地 SSH 挂载。可从宿主机运行 ./run.sh gui。' >&2; exit 1;
+    }
+  fi
   if [[ "$(docker inspect -f '{{.State.Running}}' "$container_name")" != true ]]; then
     docker start "$container_name" >/dev/null
   fi
 else
   docker run -d --name "$container_name" --network host --ipc host \
     --runtime nvidia -e NVIDIA_VISIBLE_DEVICES=all -e NVIDIA_DRIVER_CAPABILITIES=all \
-    -e MVS_ROOT=/opt/MVS -e QT_X11_NO_MITSHM=1 \
+    -e MVS_ROOT=/opt/MVS -e QT_X11_NO_MITSHM=1 "${ssh_mount[@]}" \
     -v "$project_root:/workspace" -v "$source_data:/calibration-data:ro" \
     -v /opt/MVS:/opt/MVS:ro -v "$sdk_path:$sdk_path:ro" -v /tmp/.X11-unix:/tmp/.X11-unix:ro \
     -v /run/udev:/run/udev:ro agps:ros2-humble-ubuntu22.04 sleep infinity >/dev/null

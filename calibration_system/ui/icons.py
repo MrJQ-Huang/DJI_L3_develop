@@ -121,6 +121,16 @@ def navigation_icon(index):
         painter.drawLine(QPointF(9, 13), QPointF(15, 13))
         painter.drawArc(QRectF(2.5, 7.5, 6, 10), 118 * 16, 124 * 16)
         painter.drawArc(QRectF(15.5, 7.5, 6, 10), -62 * 16, 124 * 16)
+    elif index == 5:
+        painter.drawLine(QPointF(5, 7), QPointF(19, 7))
+        painter.drawLine(QPointF(5, 14), QPointF(19, 14))
+        painter.drawLine(QPointF(5, 7), QPointF(5, 14))
+        painter.drawLine(QPointF(19, 7), QPointF(19, 14))
+        for x in (5, 19):
+            for y in (7, 14):
+                painter.drawEllipse(QPointF(x, y), 2, 2)
+        painter.drawLine(QPointF(12, 12), QPointF(12, 21))
+        painter.drawLine(QPointF(8, 21), QPointF(16, 21))
     else:
         painter.drawRoundedRect(QRectF(3, 3, 18, 18), 2, 2)
         painter.drawLine(8, 3, 8, 21)

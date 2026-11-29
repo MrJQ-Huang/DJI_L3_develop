@@ -24,9 +24,17 @@ group_args=(--clear-groups)
 if ((${#gpu_groups[@]})); then
   group_args=("--groups=$(IFS=,; echo "${gpu_groups[*]}")")
 fi
+air_ground_env=()
+if [[ -n "${AIR_GROUND_SSH_KEY:-}" ]]; then
+  air_ground_env+=(-e "AIR_GROUND_SSH_KEY=$AIR_GROUND_SSH_KEY")
+fi
+if [[ -n "${AIR_GROUND_KNOWN_HOSTS:-}" ]]; then
+  air_ground_env+=(-e "AIR_GROUND_KNOWN_HOSTS=$AIR_GROUND_KNOWN_HOSTS")
+fi
+
 # Docker exec --user UID:GID discards supplementary groups. Only setpriv runs
 # as container root; the command, ROS setup and Python all run after dropping UID.
-exec docker exec --user 0 \
+exec docker exec --user 0 "${air_ground_env[@]}" \
   -e XDG_CONFIG_HOME=/workspace/data/perception/gui-config \
   -e XDG_CACHE_HOME=/workspace/data/perception/gui-cache \
   -e DISPLAY="${DISPLAY:-}" -e XAUTHORITY=/tmp/agps-perception.xauthority \

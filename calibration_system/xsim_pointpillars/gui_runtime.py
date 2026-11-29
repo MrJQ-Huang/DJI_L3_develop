@@ -4,12 +4,14 @@ from datetime import datetime
 import gc
 import json
 from pathlib import Path
-from threading import Event, Lock
+from threading import Event
 import time
 from zoneinfo import ZoneInfo
 
 import numpy as np
 from PyQt5.QtCore import QThread, pyqtSignal
+
+from calibration_system.latest_slot import LatestSlot
 
 from .inputs import (DETECTION_XY, boxes_to_input, decode_wire, prepare_detection,
                      restrict_predictions, rigid_transform)
@@ -44,21 +46,6 @@ def driver_port_in_use():
             if int(line.split()[1].rsplit(':', 1)[1], 16) == 2369:
                 return True
     return False
-
-
-class LatestSlot:
-    """Readers receive one immutable snapshot; producers replace instead of queueing."""
-    def __init__(self):
-        self._lock = Lock()
-        self._value = None
-
-    def put(self, frame):
-        with self._lock:
-            self._value = frame
-
-    def read(self):
-        with self._lock:
-            return self._value
 
 
 @dataclass(frozen=True)
