@@ -1,5 +1,7 @@
 # 本次开发 handoff
 
+2026-12-02 妙算3用户态 Tailscale 开机自启与无调试线冷启动 4G 验收：新增 `scripts/install_manifold_tailscale_autostart.sh` 与 `scripts/ensure_local_tailscale.sh`。机载仅托管纯网络层用户态 `tailscaled`（`crontab @reboot` + 每分钟 `flock` 保活 + `9101`/`9102` TCP Serve 自检），不改系统路由，**绝不自启任何 DJI PSDK 业务进程**，本轮未调用任何相机录制或飞控接口。同时定位妙算3原厂镜像将系统时钟作为 M400 从时钟（`dji_sys`），长期室内断网未开遥控器或无卫星时可能落后于 Tailscale 新轮换证书 `NotBefore` 时间；经遥控器一次授时后 M400 自身保持走时。已在关闭遥控器、拔除调参 USB 线、飞机完整断电重启的冷启动条件下实测通过：机载 4G 自动上线 Tailnet，`serve_9101=yes`、`serve_9102=yes`，纯 4G SSH 登录成功。节点地址与凭据均保留在本地私有状态目录。
+
 2026-11-18 同进程切源候选版通过妙算回环 40 次切换，两个方向各 20 次，收到新订阅 IDR 的中位数为 3.174 秒，P95 为 3.275 秒。使用匹配的机载构建和 `--fast-switch` 启用，默认仍走原完整重连；候选版保留同一个 PSDK Core、CameraManager 和 SSH 控制会话，单独重订阅 Liveview。4G 上屏验证独立于回环结果。见[同进程切源试验](docs/REMOTE_SYSTEM_DEVELOPMENT_PLAN.md#12-同进程切源试验2026-11-18)。
 
 2026-11-17 切源按钮修复（**本段及[开发方案第11节](docs/REMOTE_SYSTEM_DEVELOPMENT_PLAN.md#11-切源按钮修复2026-11-17)优先于下方旧的切源失败记录**）：本轮只修按钮及其机载切源调用。已确认 L3 实际相机源为 **1=可见光广角，14=二维点云画面**；此前误用了7。PSDK3.18的`[7,14]`静态范围表及本地不支持检查不能作为此设备的切源依据。`l3_video_control.c`限定精确L3、有效挂载端口、源1/14，通过固定SDK内部相机传输函数发送原有02/09、11字节切源包，再读回确认；CMake独立校验官方ARM64库SHA256。没有为切源修改vendor库、放开其他相机或改变Liveview DEFAULT订阅。
