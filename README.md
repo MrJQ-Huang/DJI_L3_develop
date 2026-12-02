@@ -4,7 +4,15 @@
 
 **全程地面联调。严禁起飞、启用电机或调用飞控。**
 
-## 启动高清预览
+## 启动地面联调控制台（推荐）
+
+一体化深色地面控制台自动检测本机 Tailscale、自动发现妙算 3 的 Tailnet 地址与已部署机载版本（含 `YOLOX` 与 `--fast-switch`），集中展示 **本机 PC → 空地 4G/USB 链路 → 妙算 3 → M400 → 禅思 L3** 五级拓扑状态，并集成只读硬件探测、1080p 原码流实时预览、可见光/二维点云画面切换、机载 YOLOX 人员检测开关、实时码率/帧率曲线与原图抓拍：
+
+```bash
+bash scripts/start_l3_console.sh
+```
+
+## 命令行直接启动高清预览
 
 地面电脑需要 Python 3、Tk、SSH 和已连通的私有 Tailscale。妙算3接 M400 的 E-Port V2，运行基于固定版本 **PSDK 3.18.0** 构建的 `l3_metadata_inspect`。本机通过 SSH 启动机载会话，并通过 SOCKS5 接收从妙算 TCP 9102 转发的码流。接线、构建和网络设置见 [Linux 环境](docs/LINUX_SETUP.md#c-当前二维视频预览不使用rviz)、[机载程序](onboard/README.md)和[部署说明](docs/REMOTE_SYSTEM_DEVELOPMENT_PLAN.md)。
 
@@ -82,7 +90,8 @@ bash scripts/start_l3_preview_4g.sh \
 | 路径 | 用途 |
 | --- | --- |
 | [onboard/](onboard/README.md) | 妙算3 PSDK 应用、L3 预览与点云诊断、TCP 分发 |
-| [pc_viewer/l3_preview.py](pc_viewer/l3_preview.py) | 4G 高清预览窗口、切源、YOLO 开关与断线恢复 |
+| [pc_viewer/l3_console.py](pc_viewer/l3_console.py) 和 [scripts/start_l3_console.sh](scripts/start_l3_console.sh) | 一体化地面联调控制台（五级链路拓扑体检、只读设备探测、预览/切源/YOLO/波形图/抓拍） |
+| [pc_viewer/l3_preview.py](pc_viewer/l3_preview.py) | 命令行单会话 4G 高清预览窗口、切源、YOLO 开关与断线恢复 |
 | [pc_viewer/l3_ros_bridge.py](pc_viewer/l3_ros_bridge.py) | ROS 2 图像和点云桥接 |
 | [android/](android/L3ReadOnlyActivity.kt) 和 [pc_viewer/receiver.py](pc_viewer/receiver.py) | 早期 DJI RC Plus 2 / MSDK 可见光实验及 USB 接收器，操作步骤见 [Linux 环境](docs/LINUX_SETUP.md#a-地面电脑先复现-rgb不急着安装-ros-或-android-studio) |
 | [HANDOFF.md](HANDOFF.md) 和 [AGENTS.md](AGENTS.md) | 工程交接、验收证据及实机操作范围 |
