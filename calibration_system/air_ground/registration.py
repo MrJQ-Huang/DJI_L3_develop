@@ -47,9 +47,17 @@ def downsample(points, step, limit=None):
 def static_mask(points, boxes, margin=.20):
     valid = np.isfinite(points[:, :3]).all(axis=1)
     for box in boxes:
-        center, size, yaw = np.asarray(box[:3]), np.asarray(box[3:6]), float(box[6])
-        local = (points[:, :3] - center) @ yaw_transform(yaw_deg=np.degrees(yaw))[:3, :3]
-        valid &= ~np.all(np.abs(local) <= size / 2 + margin, axis=1)
+        hx, hy, hz = box[3] * .5 + margin, box[4] * .5 + margin, box[5] * .5 + margin
+        dz = np.abs(points[:, 2] - box[2])
+        cand = dz <= hz
+        if not np.any(cand):
+            continue
+        c, s = math.cos(float(box[6])), math.sin(float(box[6]))
+        dx = points[cand, 0] - box[0]
+        dy = points[cand, 1] - box[1]
+        hit = (np.abs(c * dx + s * dy) <= hx) & (np.abs(-s * dx + c * dy) <= hy)
+        if np.any(hit):
+            valid[np.flatnonzero(cand)[hit]] = False
     return valid
 
 
@@ -86,7 +94,7 @@ def floor_transform(points):
 
 
 class VehicleStaticReference:
-    def __init__(self, frames=10):
+    def __init__(self, frames=6):
         self.frames = frames
         self.pending = []
         self._pending_primary = []
@@ -139,6 +147,8 @@ class VehicleStaticReference:
         azimuth, elevation, distance = self._ray_bins(rays)
         ranges = np.zeros((180, 90))
         np.maximum.at(ranges, (azimuth, elevation), distance)
+        active_elev = np.flatnonzero(ranges.max(axis=0) > 0)
+        self._elev_bounds = (int(active_elev[0]), int(active_elev[-1])) if len(active_elev) else (0, 89)
         self._ray_ranges = ndimage.maximum_filter(ranges, size=3, mode=('wrap', 'nearest'))
         self.pending.clear()
         self._pending_primary.clear()
@@ -155,9 +165,11 @@ class VehicleStaticReference:
         visible = (points[:, 0] >= -.15) & (abs(points[:, 1]) <= 1.82 * points[:, 0] + .4)
         if self._ray_ranges is not None:
             azimuth, elevation, distance = self._ray_bins(points)
+            low_el, high_el = getattr(self, '_elev_bounds', (0, 89))
+            visible &= (elevation >= low_el) & (elevation <= high_el)
             limit = self._ray_ranges[azimuth, elevation]
             # Farthest neighboring return is conservative at obstacle boundaries.
-            # An empty ray conveys no occlusion evidence and still counts.
+            # Within the sensor's vertical FOV, an empty ray still counts.
             visible &= (limit == 0) | (distance <= limit + np.maximum(.30, .035 * limit))
         return visible
 
@@ -239,13 +251,15 @@ class Alignment:
 
 
 def refine_point_to_plane(ref, source, initial, iterations=18):
-    source = downsample(source, .09, 6200)[:, :3]
+    fine_src = downsample(source, .09, 6200)[:, :3]
     matrix = np.array(initial, dtype=float, copy=True)
     eig = 0.
-    if not len(source):
+    if not len(fine_src):
         return Alignment(matrix, float('inf'), 0., 0.)
+    coarse_src = fine_src[::max(1, len(fine_src) // 2000)]
     for iteration in range(iterations):
-        points = transform_points(matrix, source)
+        active = coarse_src if iteration < 9 else fine_src
+        points = transform_points(matrix, active)
         gate = .52 if iteration < 4 else (.27 if iteration < 7 else .17)
         distance, index = ref.tree.query(points, distance_upper_bound=gate)
         keep = distance < gate
@@ -255,14 +269,16 @@ def refine_point_to_plane(ref, source, initial, iterations=18):
         error = np.sum((x - ref.target[index[keep]]) * normals, axis=1)
         weights = np.sqrt(np.minimum(1., .055 / np.maximum(abs(error), 1e-8)))
         basis = np.column_stack((np.cross(x, normals), normals)) * weights[:, None]
-        update = np.linalg.lstsq(basis, -error * weights, rcond=1e-5)[0]
+        ata = basis.T @ basis
+        atb = -basis.T @ (error * weights)
+        update = np.linalg.lstsq(ata, atb, rcond=1e-5)[0]
         if not np.isfinite(update).all():
             break
-        eig = float(np.linalg.eigvalsh(basis.T @ basis / len(x))[0])
+        eig = float(np.linalg.eigvalsh(ata / len(x))[0])
         matrix = rigid(Rotation.from_rotvec(update[:3]).as_matrix(), update[3:]) @ matrix
-        if iteration >= 7 and np.linalg.norm(update) < .0003:
+        if iteration >= 9 and np.linalg.norm(update) < .0003:
             break
-    points = transform_points(matrix, source)
+    points = transform_points(matrix, fine_src)
     distance, index = ref.tree.query(points, distance_upper_bound=.12)
     non_floor = points[:, 2] > .18
     visible = non_floor & ref.potentially_visible(points)
@@ -289,7 +305,7 @@ def grid(points, step):
 
 
 class GravityConstrainedBBS3D:
-    """Yaw sweep with correlations on the coarse level and bounded fine search."""
+    """Yaw sweep with single-target FFT correlations and vectorized branch-and-bound."""
 
     def __init__(self, bounds=((-15., 20.), (-15., 15.)), candidates=4, angle_step=5):
         self.bounds = np.asarray(bounds)
@@ -303,42 +319,91 @@ class GravityConstrainedBBS3D:
             return []
         coarse = .40
         target, origin = grid(tgt, coarse)
+        src_xy = np.ascontiguousarray(src[:, :2], dtype=np.float32)
+        src_z_bin = np.clip(np.floor(src[:, 2] / .55).astype(np.int32), 0, 6)
+        max_r = float(np.hypot(src_xy[:, 0], src_xy[:, 1]).max())
+        max_cloud_span = int(math.ceil(2.0 * max_r / coarse)) + 3
+        ht, wt = target.shape[1], target.shape[2]
+        fft_h = 1 << int(math.ceil(math.log2(max(8, ht + max_cloud_span))))
+        fft_w = 1 << int(math.ceil(math.log2(max(8, wt + max_cloud_span))))
+        target_fft = np.fft.rfft2(target, s=(fft_h, fft_w), axes=(1, 2))
+
         coarse_pool = []
+        low_bound = np.ceil(self.bounds[:, 0] / coarse).astype(int)
+        high_bound = np.floor(self.bounds[:, 1] / coarse).astype(int)
         for yaw in range(-180, 180, self.angle_step):
-            rot = yaw_transform(yaw_deg=yaw)[:3, :3]
-            cloud, source_origin = grid(src @ rot.T, coarse)
-            scores = signal.fftconvolve(target, cloud[:, ::-1, ::-1], axes=(1, 2)).sum(axis=0)
-            shifts = origin - source_origin - np.asarray(cloud.shape[1:]) + 1
-            low = np.maximum(0, np.ceil(self.bounds[:, 0] / coarse).astype(int) - shifts)
-            high = np.minimum(scores.shape, np.floor(self.bounds[:, 1] / coarse).astype(int) - shifts + 1)
-            area = scores[low[0]:high[0], low[1]:high[1]]
-            if area.size == 0:
+            rad = math.radians(yaw)
+            c, s = math.cos(rad), math.sin(rad)
+            rx = c * src_xy[:, 0] - s * src_xy[:, 1]
+            ry = s * src_xy[:, 0] + c * src_xy[:, 1]
+            cx = np.floor(rx / coarse).astype(np.int32)
+            cy = np.floor(ry / coarse).astype(np.int32)
+            sx0, sy0 = int(cx.min()), int(cy.min())
+            hc = int(cx.max()) - sx0 + 1
+            wc = int(cy.max()) - sy0 + 1
+            if max(hc, wc) > 350:
+                raise ValueError('配准点云超出室内体素搜索范围')
+            if ht + hc - 1 > fft_h or wt + wc - 1 > fft_w:
+                fft_h = 1 << int(math.ceil(math.log2(ht + hc)))
+                fft_w = 1 << int(math.ceil(math.log2(wt + wc)))
+                target_fft = np.fft.rfft2(target, s=(fft_h, fft_w), axes=(1, 2))
+            cloud_rev = np.zeros((7, hc, wc), np.float32)
+            cloud_rev[src_z_bin, (hc - 1) - (cx - sx0), (wc - 1) - (cy - sy0)] = 1.0
+            cloud_fft = np.fft.rfft2(cloud_rev, s=(fft_h, fft_w), axes=(1, 2))
+            scores = np.fft.irfft2((target_fft * cloud_fft).sum(axis=0), s=(fft_h, fft_w))[:ht + hc - 1, :wt + wc - 1]
+            shifts = origin - np.array((sx0, sy0)) - np.array((hc, wc)) + 1
+            low = np.maximum(0, low_bound - shifts)
+            high = np.minimum(scores.shape, high_bound - shifts + 1)
+            if high[0] <= low[0] or high[1] <= low[1]:
                 continue
-            top = np.argpartition(area.ravel(), -min(4, area.size))[-min(4, area.size):]
+            area = scores[low[0]:high[0], low[1]:high[1]]
+            k_top = min(4, area.size)
+            top = np.argpartition(area.ravel(), -k_top)[-k_top:]
             for row, col in zip(*np.unravel_index(top, area.shape)):
                 xy = coarse * (np.array([row, col]) + low + shifts)
                 coarse_pool.append((float(area[row, col]), xy[0], xy[1], float(yaw)))
+
         seeds = self._diverse(coarse_pool, max(15, self.candidates * 4), .48, 8)
+        offsets_9 = np.array([(dx, dy) for dx in (-1, 0, 1) for dy in (-1, 0, 1)], dtype=np.int32)
         for step, step_yaw in ((.20, 2.5), (.10, 1.25)):
             occupancy, origin = grid(tgt, step)
             occupied = occupancy.astype(bool)
-            # Dilation bounds the score in adjacent translation cells before issuing exact queries.
+            occ_h, occ_w = occupied.shape[1], occupied.shape[2]
             upper = ndimage.maximum_filter(occupied, size=(1, 3, 3), mode='constant')
+            rot_cache = {}
             children = []
+            keep_limit = max(10, 2 * self.candidates)
+            prune_floor = 0
             for _, x, y, yaw in seeds:
                 for new_yaw in (yaw - step_yaw, yaw, yaw + step_yaw):
-                    coords = src @ yaw_transform(yaw_deg=new_yaw)[:3, :3].T
-                    for dx in (-step, 0., step):
-                        for dy in (-step, 0., step):
-                            xy = np.floor((coords[:, :2] + [x + dx, y + dy]) / step).astype(int) - origin
-                            z = np.clip(np.floor(coords[:, 2] / .55).astype(int), 0, 6)
-                            keep = ((xy >= 0) & (xy < occupied.shape[1:])).all(axis=1)
-                            idx = (z[keep], xy[keep, 0], xy[keep, 1])
-                            if not np.count_nonzero(upper[idx]):
-                                continue
-                            score = int(np.count_nonzero(occupied[idx]))
-                            children.append((score, x + dx, y + dy, new_yaw))
-            seeds = self._diverse(children, max(10, 2 * self.candidates), step * 1.6, step_yaw * 1.4)
+                    coords = rot_cache.get(new_yaw)
+                    if coords is None:
+                        rad = math.radians(new_yaw)
+                        c, s = math.cos(rad), math.sin(rad)
+                        coords = np.column_stack((c * src_xy[:, 0] - s * src_xy[:, 1],
+                                                  s * src_xy[:, 0] + c * src_xy[:, 1]))
+                        rot_cache[new_yaw] = coords
+                    base_xy = np.floor((coords + [x, y]) / step).astype(np.int32) - origin
+                    in_center = ((base_xy[:, 0] >= 0) & (base_xy[:, 0] < occ_h)
+                                 & (base_xy[:, 1] >= 0) & (base_xy[:, 1] < occ_w))
+                    upper_bound = int(np.count_nonzero(upper[src_z_bin[in_center], base_xy[in_center, 0], base_xy[in_center, 1]]))
+                    if upper_bound == 0 or (len(children) >= keep_limit and upper_bound <= prune_floor):
+                        continue
+                    shifted = base_xy[None, :, :] + offsets_9[:, None, :]
+                    valid = ((shifted[:, :, 0] >= 0) & (shifted[:, :, 0] < occ_h)
+                             & (shifted[:, :, 1] >= 0) & (shifted[:, :, 1] < occ_w))
+                    sx = np.clip(shifted[:, :, 0], 0, occ_h - 1)
+                    sy = np.clip(shifted[:, :, 1], 0, occ_w - 1)
+                    hits = occupied[src_z_bin[None, :], sx, sy] & valid
+                    counts = np.count_nonzero(hits, axis=1)
+                    for idx_off, score in enumerate(counts.tolist()):
+                        if score > 0:
+                            ox, oy = offsets_9[idx_off]
+                            children.append((score, x + ox * step, y + oy * step, new_yaw))
+                    if len(children) >= keep_limit * 4:
+                        prune_floor = sorted((c[0] for c in children), reverse=True)[keep_limit - 1]
+            seeds = self._diverse(children, keep_limit, step * 1.6, step_yaw * 1.4)
+        seeds = self._diverse(seeds, self.candidates, .45, 8.)
         return [yaw_transform(x, y, yaw_deg=yaw) for _, x, y, yaw in seeds[:self.candidates]]
 
     @staticmethod
@@ -407,6 +472,7 @@ class RegistrationEngine:
         self.force_manual = False
         self.generation = 0
         self.future = None
+        self.search_attempts = 0
 
     def reseed(self, initial=None, *, force=False):
         self.generation += 1
@@ -472,7 +538,8 @@ class RegistrationEngine:
             > np.deg2rad(4))
         if interval < .2 or (interval < .42 and not moved):
             return
-        if len(self.submap.frames) < 3 and self.manual is None:
+        min_frames = 2 if self.search_attempts == 0 else 3
+        if len(self.submap.frames) < min_frames and self.manual is None:
             return
         initial = self.alignment.matrix if self.alignment else self.manual
         guided = self.manual is not None or (self.alignment is not None and self.alignment.mode == 'guided')
@@ -480,6 +547,7 @@ class RegistrationEngine:
         self.last_start = now
         if self.alignment is None:
             self.state = 'SEARCHING'
+            self.search_attempts += 1
         source = self.submap.points()
         options = {'guided': True} if guided else {}
         self.future = (self.generation, self.executor.submit(self.matcher.align, self.reference, source, initial,

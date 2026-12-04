@@ -1,0 +1,5 @@
+<library path="p450_rviz_panel">
+  <class name="p450_rviz_panel/Perception" type="p450_rviz_panel::PerceptionPanel" base_class_type="rviz_common::Panel">
+    <description>Connect, start or stop both aircraft inference models, and monitor their state.</description>
+  </class>
+</library>

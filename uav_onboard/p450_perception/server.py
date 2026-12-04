@@ -1,0 +1,439 @@
+"""Aircraft-side sensor processing and control over one SSH connection."""
+
+from array import array
+from collections import deque
+from dataclasses import asdict, replace
+import json
+import os
+import sys
+import threading
+import time
+
+import cv2
+import numpy as np
+from nav_msgs.msg import Odometry
+from rclpy import create_node, init, try_shutdown
+from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
+from rclpy.serialization import serialize_message
+from sensor_msgs.msg import CameraInfo, CompressedImage, Image, Imu, PointCloud2, PointField
+
+from bridge import SENSOR_QOS, bgr_image
+from centerpoint import CenterPointPerson
+from fusion_tracker import (CrossModalFuser, GeometricClusterAssistor, Projection, Track3DManager,
+                            load_extrinsics, save_extrinsics)
+from lio_bridge import (SECOND, LioBridge, RawScan, ScanReference, body_from_ground, inverse, stamp_ns,
+                        transform_points)
+from models import PointPillarsPerson, YoloPerson, lidar_xyzi
+from pointcloud_prep import GroundCloud, stamp_seconds
+from protocol import (CAMERA_INFO, POINTS, PROTOCOL_MINOR, RGB, STATUS, VERSION,
+                      compress_cloud, encode, pack_cloud, pack_rgb)
+from settings import Settings
+
+
+POINT_FIELDS = [PointField(name=name, offset=4 * i, datatype=PointField.FLOAT32, count=1)
+                for i, name in enumerate(('x', 'y', 'z', 'intensity'))]
+
+
+class Output:
+    def __init__(self, node, stream):
+        self.node = node
+        self.stream = stream
+        self.cv = threading.Condition()
+        self.pending = {}
+        self.stopping = False
+
+    def submit(self, channel, payload, key=None):
+        with self.cv:
+            self.pending[key if key is not None else channel] = (channel, payload)
+            self.cv.notify()
+
+    def status(self, name, state, **data):
+        self.submit(STATUS, json.dumps(dict(model=name, state=state, **data)).encode(), key=name)
+
+    def send(self):
+        try:
+            while True:
+                with self.cv:
+                    self.cv.wait_for(lambda: self.pending or self.stopping, timeout=1)
+                    if self.stopping:
+                        return
+                    messages = list(self.pending.values())
+                    self.pending.clear()
+                for channel, payload in messages or [(0, b'')]:
+                    self.stream.write(encode(channel, payload))
+                self.stream.flush()
+        except (BrokenPipeError, OSError, ValueError) as error:
+            print(f'Aircraft stream closed: {error}', file=sys.stderr)
+            self.node.context.try_shutdown()
+
+    def close(self):
+        with self.cv:
+            self.stopping = True
+            self.cv.notify_all()
+
+
+class Worker:
+    def __init__(self, name, model_factory, processor, output, settings):
+        self.name = name
+        self.model_factory = model_factory
+        self.processor = processor
+        self.output = output
+        self.cv = threading.Condition()
+        self.frame = None
+        self.settings = settings
+        self.closed = False
+        self.thread = threading.Thread(target=self.run, daemon=True, name=name)
+        self.thread.start()
+
+    def submit(self, frame):
+        self.submit_at(frame, time.monotonic(), time.time_ns())
+
+    def submit_at(self, frame, received, received_ns):
+        with self.cv:
+            self.frame = (frame, received, received_ns)
+            self.cv.notify()
+
+    def configure(self, settings):
+        with self.cv:
+            self.settings = settings
+            self.cv.notify()
+
+    def close(self):
+        with self.cv:
+            self.closed = True
+            self.cv.notify()
+
+    def run(self):
+        model = None
+        selection = None
+        settings = None
+        state = 'preview'
+        frames = 0
+        elapsed = {}
+        last_report = time.monotonic()
+        self.output.status(self.name, state)
+        try:
+            while True:
+                with self.cv:
+                    self.cv.wait_for(lambda: self.frame is not None or self.settings is not settings or self.closed)
+                    if self.closed:
+                        break
+                    frame, self.frame = self.frame, None
+                    settings = self.settings
+                backend = getattr(settings, f'{self.name}_backend', 'ground')
+                active = settings.enabled and self.model_factory is not None
+                choice = (active, backend)
+                if choice != selection:
+                    selection = choice
+                    frames = 0
+                    elapsed.clear()
+                    last_report = time.monotonic()
+                    state = 'preview'
+                    if model is not None:
+                        model.close()
+                        model = None
+                    if active:
+                        self.output.status(self.name, 'loading', backend=backend)
+                        try:
+                            model = self.model_factory(backend)
+                            state = 'running'
+                        except Exception as error:
+                            state = 'error'
+                            self.output.status(self.name, state, backend=backend, error=str(error))
+                    if state != 'error':
+                        self.output.status(self.name, state, backend=backend)
+                if frame is None:
+                    continue
+                try:
+                    start = time.monotonic()
+                    processing_settings = settings
+                    if state == 'error' and self.model_factory is not None:
+                        processing_settings = replace(settings, enabled=False)
+                    measurements = self.processor(*frame, model, processing_settings, self.output)
+                    measurements['process_ms'] = (time.monotonic() - start) * 1000
+                    if state == 'error' and self.model_factory is None:
+                        state = 'preview'
+                except Exception as error:
+                    if state != 'error':
+                        print(f'{self.name} processing failed: {error}', file=sys.stderr)
+                        self.output.status(self.name, 'error', backend=backend, error=str(error))
+                    state = 'error'
+                    if model is not None:
+                        model.close()
+                        model = None
+                    continue
+                count = measurements.pop('detections')
+                extras = measurements.pop('extras', {})
+                for key, duration in measurements.items():
+                    elapsed[key] = elapsed.get(key, 0) + duration
+                frames += 1
+                now = time.monotonic()
+                if now - last_report >= 1:
+                    if state != 'error':
+                        self.output.status(self.name, state, backend=backend, detections=count,
+                                           fps=round(frames / (now - last_report), 2), **extras,
+                                           **{key: round(value / frames, 2) for key, value in elapsed.items()})
+                    frames = 0
+                    elapsed.clear()
+                    last_report = now
+        finally:
+            if model is not None:
+                model.close()
+
+
+class Perception:
+    def __init__(self, with_lio=False):
+        self.lio = LioBridge() if with_lio else None
+        self.camera = None
+        self.camera_lock = threading.Lock()
+        self.rgb_frames = deque(maxlen=8)
+        self.cloud = GroundCloud()
+        self.geometry = GeometricClusterAssistor()
+        self.fuser = CrossModalFuser()
+        self.tracker = Track3DManager()
+        self.lidar_worker = None
+        self.result_lock = threading.Lock()
+        self.latest_result = None
+
+    def camera_info(self, camera, output):
+        with self.camera_lock:
+            self.camera = camera
+        output.submit(CAMERA_INFO, serialize_message(camera))
+
+    def imu(self, frame):
+        acceleration, angular = frame.linear_acceleration, frame.angular_velocity
+        acc = (acceleration.x, acceleration.y, acceleration.z)
+        gyro = (angular.x, angular.y, angular.z)
+        if self.lio is not None:
+            lidar_from_body = self.lio.body_from_lidar[:3, :3].T
+            acc, gyro = lidar_from_body @ acc, lidar_from_body @ gyro
+        self.cloud.attitude.push(stamp_seconds(frame.header), time.monotonic(), acc, gyro)
+
+    def color_frame(self, frame, receipt, received_ns, model, settings, output):
+        image = bgr_image(frame)
+        start = time.monotonic()
+        boxes = model.detect(image, settings.rgb_conf) if model else []
+        inferred = time.monotonic()
+        stamp = stamp_seconds(frame.header)
+        with self.camera_lock:
+            self.rgb_frames.append((stamp, receipt, boxes))
+        ok, jpeg = cv2.imencode('.jpg', image, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        if not ok:
+            raise RuntimeError('Could not encode RealSense RGB')
+        compressed = CompressedImage(header=frame.header, format='jpeg', data=array('B', jpeg.tobytes()))
+        output.submit(RGB, pack_rgb(serialize_message(compressed), {
+            'boxes_2d': [list(box) + [-1] for box in boxes], 'stamp_s': stamp,
+            'inference_ms': round((inferred - start) * 1000, 2), 'aircraft_received_ns': received_ns,
+            'sent_ns': time.time_ns(),
+        }))
+        return dict(detections=len(boxes), inference_ms=(inferred - start) * 1000,
+                    encode_ms=(time.monotonic() - inferred) * 1000)
+
+    def prepare_frame(self, frame, receipt, received_ns, _, settings, output):
+        start = time.monotonic()
+        if self.lio is not None:
+            raw = RawScan.from_serialized(frame)
+        else:
+            raw = RawScan(frame.header, lidar_xyzi(frame, normalize=False),
+                          frame.width * frame.height, stamp_ns(frame.header))
+        stamp = raw.end_ns / SECOND
+        points = self.cloud.process(raw.points, stamp, receipt, settings.sweeps, settings.ceiling_z)
+        reference = ScanReference(raw.end_ns, receipt, received_ns, points.pose)
+        if self.lio is not None:
+            self.lio.add_raw(reference)
+        prepared = time.monotonic()
+        self.lidar_worker.submit_at((points, settings, reference), receipt, received_ns)
+        tracks = []
+        with self.camera_lock:
+            nearest_rgb = self.closest_rgb(receipt)
+        with self.result_lock:
+            result = self.latest_result if settings.enabled else None
+        if result and (receipt - result[1] > .55 or result[3] != settings.lidar_backend):
+            result = None
+        if result:
+            tracks = result[0]
+            delta = result[2] - points.pose['heading_rad']
+            if abs(delta) > .005:
+                tracks = [self.reorient(track, delta) for track in tracks]
+
+        view = points.single
+        registration_cloud = False
+        odom_meta = None
+        if settings.map_stream and self.lio is not None:
+            sample = self.lio.select_scan(receipt)
+            if sample is not None:
+                deskewed, odometry, reference = sample
+                ground_transform = body_from_ground(self.lio.body_from_lidar, reference.pose)
+                view = lidar_xyzi(deskewed, normalize=False)
+                view[:, :3] = transform_points(inverse(ground_transform), view[:, :3])
+                if settings.map_ceiling_z is not None:
+                    view = view[view[:, 2] <= settings.map_ceiling_z]
+                registration_cloud = True
+                odom_meta = self.lio.metadata(odometry, ground_transform, reference.pose['imu_valid'])
+                tracks = self.lio.move_tracks(result, odometry, ground_transform)
+                with self.camera_lock:
+                    nearest_rgb = self.closest_rgb(reference.receipt)
+            else:
+                odom_meta = {'valid': False, 'reset_id': self.lio.reset_id, 'degenerated': False}
+        cloud = PointCloud2(header=raw.header, height=1, width=len(view), fields=POINT_FIELDS,
+                            is_dense=True, point_step=16, row_step=len(view) * 16,
+                            data=array('B', view.astype('<f4', copy=False).tobytes()))
+        cloud.header.frame_id = 'uav_ground_frame'
+        point_stamp_ns = odometry.stamp if registration_cloud else raw.end_ns
+        cloud.header.stamp.sec, cloud.header.stamp.nanosec = divmod(point_stamp_ns, SECOND)
+        metadata = {
+            'pose': reference.pose, 'tracks_3d': tracks, 'extrinsics': settings.extrinsics,
+            'stamp_s': point_stamp_ns / SECOND, 'matched_rgb_s': nearest_rgb[0] if nearest_rgb else None,
+            'aircraft_received_ns': reference.received_ns, 'sent_ns': time.time_ns(),
+            'sweep_points': len(points.sweeps), 'input_points': raw.count,
+            'registration_cloud': registration_cloud,
+        }
+        if odom_meta is not None:
+            metadata['odom'] = odom_meta
+        output.submit(POINTS, pack_cloud(compress_cloud(cloud), metadata))
+        return dict(detections=len(tracks), preprocess_ms=(prepared - start) * 1000,
+                    encode_ms=(time.monotonic() - prepared) * 1000, extras={
+                        'pose': reference.pose, 'sweeps': settings.sweeps, 'ceiling_z': settings.ceiling_z,
+                        'input_points': raw.count, 'visible_points': len(view),
+                        'sweep_points': len(points.sweeps), 'registration_cloud': registration_cloud,
+                    })
+
+    @staticmethod
+    def reorient(track, delta):
+        x, y = track['x'], track['y']
+        vx, vy = track['vx'], track['vy']
+        c, s = np.cos(delta), np.sin(delta)
+        x, y = float(c*x - s*y), float(s*x + c*y)
+        vx, vy = float(c*vx - s*vy), float(s*vx + c*vy)
+        new = dict(track, x=x, y=y, yaw=track['yaw'] + delta, vx=vx, vy=vy,
+                   bearing_deg=float(np.degrees(np.arctan2(y, x))))
+        new['box'] = [new[key] for key in ('x', 'y', 'z', 'l', 'w', 'h', 'yaw', 'score')]
+        return new
+
+    def closest_rgb(self, receipt):
+        return min((item for item in self.rgb_frames if abs(item[1] - receipt) < 0.17),
+                   key=lambda item: abs(item[1] - receipt), default=None)
+
+    def lidar_frame(self, frame, receipt, _, model, settings, output):
+        points, capture_config, reference = frame
+        inference_start = time.monotonic()
+        if not settings.enabled:
+            self.tracker.tracks.clear()
+            with self.result_lock:
+                self.latest_result = None
+            return dict(detections=0, inference_ms=0., fusion_ms=0.)
+
+        threshold = min(0.18, settings.lidar_conf)
+        boxes = model.detect_ground(points.sweeps, threshold) if model else []
+        inferred = time.monotonic()
+        geometry = self.geometry.detect(points.sweeps) if settings.geom_assist else []
+        with self.camera_lock:
+            camera = self.camera
+            entry = self.closest_rgb(receipt)
+        rgb = entry[2] if entry else []
+        projection = (Projection(camera, capture_config.extrinsics, points.pose)
+                      if camera is not None and camera.k[0] > 0 else None)
+        proposals = self.fuser.detect(boxes, geometry, points.sweeps, rgb, projection,
+                                      settings.lidar_conf, settings.rgb_conf, self.tracker.tracks)
+        heading = points.pose['heading_rad']
+        tracks = self.tracker.update(proposals, receipt, heading)
+        with self.result_lock:
+            self.latest_result = (tracks, receipt, heading, settings.lidar_backend, reference)
+        return dict(detections=len(tracks), inference_ms=(inferred - inference_start) * 1000,
+                    fusion_ms=(time.monotonic() - inferred) * 1000,
+                    queue_ms=(inference_start - receipt) * 1000)
+
+
+def make_lidar(name):
+    if name == 'geometric_only':
+        return None
+    return CenterPointPerson() if name == 'centerpoint' else PointPillarsPerson()
+
+
+def command_server(node, output, workers, settings):
+    for line in sys.stdin:
+        try:
+            action = line.strip()
+            if not action:
+                continue
+            if action in ('start', 'stop', 'disconnect'):
+                command = action
+                fields = {}
+            else:
+                fields = json.loads(action)
+                if not isinstance(fields, dict):
+                    raise ValueError('Expected a JSON control object')
+                command = fields.pop('cmd', 'set_config')
+            if command == 'disconnect':
+                break
+            if command in ('start', 'stop'):
+                fields['enabled'] = command == 'start'
+            elif command == 'ping':
+                output.status('clock', 'pong', token=fields['token'], aircraft_ns=time.time_ns())
+                continue
+            elif command not in ('set_config', 'save_extrinsics'):
+                raise ValueError(f'Unknown command: {command}')
+            updated = settings.update(fields)
+            if command == 'save_extrinsics' or ('extrinsics' in fields and command == 'set_config'):
+                save_extrinsics(updated.extrinsics)
+            settings = updated
+            for worker in workers:
+                worker.configure(settings)
+            output.status('config', 'saved' if command == 'save_extrinsics' else 'applied',
+                          settings=asdict(settings))
+        except (ValueError, TypeError, KeyError, OSError) as error:
+            output.status('config', 'error', error=str(error))
+    node.context.try_shutdown()
+
+
+def main():
+    # Reserve a private copy of stdout exclusively for P45E packets.
+    stream = os.fdopen(os.dup(sys.stdout.fileno()), 'wb', buffering=65536)
+    os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+    cv2.setNumThreads(1)
+    init(args=[])
+    node = create_node('p450_people_detection')
+    executor = SingleThreadedExecutor()
+    executor.add_node(node)
+    output = Output(node, stream)
+    settings = Settings(extrinsics=load_extrinsics())
+    with_lio = os.environ.get('P450_WITH_LIO') == '1'
+    perception = Perception(with_lio)
+    rgb = Worker('rgb', YoloPerson, perception.color_frame, output, settings)
+    lidar = Worker('lidar', make_lidar, perception.lidar_frame, output, settings)
+    perception.lidar_worker = lidar
+    cloud = Worker('cloud', None, perception.prepare_frame, output, settings)
+    if with_lio:
+        from prometheus_msgs.msg import LivoxCustomMsg
+
+        node.create_subscription(LivoxCustomMsg, '/livox/lidar', cloud.submit, SENSOR_QOS, raw=True)
+        node.create_subscription(PointCloud2, '/cloud_registered_body', perception.lio.add_cloud, SENSOR_QOS)
+        node.create_subscription(Odometry, '/Odometry', perception.lio.add_odometry, SENSOR_QOS)
+    else:
+        node.create_subscription(PointCloud2, '/p450_capture/lidar', cloud.submit, SENSOR_QOS)
+    node.create_subscription(Image, '/p450_capture/d435i/color/image_raw', rgb.submit, SENSOR_QOS)
+    node.create_subscription(Imu, '/livox/imu', perception.imu, SENSOR_QOS)
+    node.create_subscription(CameraInfo, '/p450_capture/d435i/color/camera_info',
+                             lambda frame: perception.camera_info(frame, output), SENSOR_QOS)
+    writer = threading.Thread(target=output.send, daemon=True)
+    writer.start()
+    output.status('session', 'connected', version=VERSION, protocol_minor=PROTOCOL_MINOR,
+                  capabilities=['lio', 'registration_cloud'] if with_lio else [], settings=asdict(settings))
+    threading.Thread(target=command_server, args=(node, output, (rgb, lidar, cloud), settings), daemon=True).start()
+    try:
+        executor.spin()
+    except (ExternalShutdownException, KeyboardInterrupt):
+        pass
+    finally:
+        for worker in (cloud, lidar, rgb):
+            worker.close()
+        output.close()
+        for thread in (cloud.thread, lidar.thread, rgb.thread, writer):
+            thread.join(timeout=2)
+        executor.shutdown()
+        node.destroy_node()
+        try_shutdown()
+
+
+if __name__ == '__main__':
+    main()

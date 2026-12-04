@@ -832,6 +832,9 @@ class JointCalibrationWindow(QMainWindow):
         self.air_ground_page.layout_requested.connect(self._air_ground_layout)
         self.air_ground_page.vehicle_requested.connect(self._air_ground_lidar)
         self.air_ground_page.perception_requested.connect(self.overview_page.perception_toggle.click)
+        self.air_ground_page.vehicle_cloud_toggled.connect(self._air_ground_vehicle_cloud)
+        self.air_ground_page.camera_stream_requested.connect(self._air_ground_camera_stream)
+        self.air_ground_page.yolo_detection_requested.connect(self._air_ground_yolo_detection)
         self.pages.addWidget(_page_scroll_container(self.air_ground_page))
         content_layout.addWidget(self.pages, 1)
         self.shared_log_panel = SharedLogPanel(self.log_bus, content)
@@ -1259,8 +1262,8 @@ class JointCalibrationWindow(QMainWindow):
         elif index == PAGE_CAM_LIDAR:
             self.cam_lidar_page.request_lidar_discovery()
         elif index == PAGE_AIR_GROUND:
+            self.air_ground_page.set_runtime_dir(self.overview_page._perception_runtime)
             coordinator = self.air_ground_page.runtime
-            coordinator.command("runtime", self.overview_page._perception_runtime)
             session = self.cam_lidar_page.session
             coordinator.command("update_session", session.path if session else self._air_ground_start_session)
         QTimer.singleShot(0, self._apply_camera_controls_layout)
@@ -1297,10 +1300,25 @@ class JointCalibrationWindow(QMainWindow):
 
     def _air_ground_lidar(self, name):
         from calibration_system.xsim_pointpillars.gui_runtime import driver_port_in_use
+        from calibration_system.air_ground.xsim_service import BackgroundShellTask
 
         page = self.lidar_pages[name]
+        runtime_dir = Path(self.overview_page._perception_runtime)
+        owner_file = runtime_dir / "clouds" / f".{name}.owner.json"
+        helper = getattr(self, "_air_ground_lidar_task", None)
+        if helper is None:
+            helper = self._air_ground_lidar_task = BackgroundShellTask()
         if page.controller.active:
             page.controller.stop()
+        elif owner_file.is_file():
+            lidar_sh = Path(__file__).resolve().parents[2] / "scripts/perception/lidar.sh"
+            self.set_status(f"正在停止 {name} 后台采集桥接…")
+            helper.run_async(
+                ["bash", str(lidar_sh), "stop", "--lidar", name, "--runtime-dir", str(runtime_dir)],
+                f"stop {name}",
+                on_done=lambda ok, msg: QTimer.singleShot(
+                    0, lambda: self.set_status(f"{name} 后台采集已停止" if ok else f"{name} 停止异常：{msg}")),
+            )
         elif driver_port_in_use() or name in self.air_ground_page.runtime.latest.read().vehicle.available:
             self.set_status("AT128 已由现有进程采集，空地协同读取完整帧交换")
         else:
@@ -1316,6 +1334,117 @@ class JointCalibrationWindow(QMainWindow):
                 page.start()
             else:
                 self.set_status("请先在联合标定中选择 AT128 授权会话")
+
+    def _air_ground_vehicle_cloud(self, enabled):
+        if not enabled:
+            self.set_status("已暂停空地协同车端点云流显示")
+            return
+        from calibration_system.xsim_pointpillars.gui_runtime import driver_port_in_use
+        from calibration_system.air_ground.xsim_service import BackgroundShellTask
+
+        snap = self.air_ground_page.runtime.latest.read()
+        if "AT128" in snap.vehicle.available or driver_port_in_use() or self.lidar_pages["AT128"].controller.active:
+            self.set_status("已恢复空地协同车端点云流")
+            return
+        session = self.cam_lidar_page.session
+        session_path = session.path if session else self._air_ground_start_session
+        if not session_path:
+            self.set_status("已开启车端点云流；等待 AT128 会话配置")
+            return
+        lidar_sh = Path(__file__).resolve().parents[2] / "scripts/perception/lidar.sh"
+        runtime_dir = Path(self.overview_page._perception_runtime)
+        helper = getattr(self, "_air_ground_lidar_task", None)
+        if helper is None:
+            helper = self._air_ground_lidar_task = BackgroundShellTask()
+        self.set_status("正在启动 AT128 点云采集桥接…")
+        helper.run_async(
+            ["bash", str(lidar_sh), "start", "--lidar", "AT128", "--container", "agps",
+             "--session", str(session_path), "--runtime-dir", str(runtime_dir), "--start-driver"],
+            "start AT128",
+            on_done=lambda ok, msg: QTimer.singleShot(
+                0, lambda: self.set_status("AT128 点云流已启动" if ok else f"AT128 启动失败：{msg}")),
+        )
+
+    def _resolve_bound_camera_serial(self, camera):
+        try:
+            slot = int(camera[3:]) - 1
+        except ValueError:
+            return None
+        if 0 <= slot < len(self.overview_page._slot_serials):
+            serial = self.overview_page._slot_serials[slot]
+            if serial:
+                return serial
+        session = self.cam_lidar_page.session
+        if session and camera in session.cameras:
+            return session.cameras[camera].serial
+        for serial, pos in CAMERA_POSITIONS.items():
+            if pos == slot + 1:
+                return serial
+        return None
+
+    def _air_ground_camera_stream(self, camera, enabled):
+        if self.sdk is None:
+            self.set_status("海康 MVS SDK 未就绪，无法打开车端相机")
+            return
+        if not self.cameras:
+            self.refresh_cameras()
+        serial = self._resolve_bound_camera_serial(camera)
+        if not serial:
+            self.set_status(f"未找到 {camera} 绑定的相机序列号")
+            return
+        connected = serial in self.connected_camera_serials()
+        if enabled and not connected:
+            self.toggle_overview_camera(serial)
+        elif not enabled and connected:
+            self.toggle_overview_camera(serial)
+
+    def _air_ground_yolo_detection(self, camera, enabled):
+        from calibration_system.air_ground.xsim_service import BackgroundShellTask
+
+        runtime_dir = Path(self.overview_page._perception_runtime)
+        start_sh = Path(__file__).resolve().parents[2] / "scripts/perception/start.sh"
+        helper = getattr(self, "_air_ground_yolo_task", None)
+        if helper is None:
+            helper = self._air_ground_yolo_task = BackgroundShellTask()
+        if not enabled:
+            if self.overview_page.perception_toggle.isChecked():
+                self.overview_page.perception_toggle.setChecked(False)
+            helper.run_async(
+                ["bash", str(start_sh), "stop", "--runtime-dir", str(runtime_dir)],
+                "stop yolo",
+                on_done=lambda ok, msg: QTimer.singleShot(
+                    0, lambda: self.set_status("车端 YOLO 检测已停止" if ok else f"停止 YOLO 提示：{msg}")),
+            )
+            return
+        self._air_ground_camera_stream(camera, True)
+        if self.overview_page.perception_scheme.currentIndex() != 0:
+            self.overview_page.perception_scheme.setCurrentIndex(0)
+        session = self.cam_lidar_page.session
+        session_path = session.path if session else self._air_ground_start_session
+        cmd = ["bash", str(start_sh), "start", "--runtime-dir", str(runtime_dir),
+               "--lidar-runtime-dir", str(runtime_dir / "clouds")]
+        local_cfg = Path(__file__).resolve().parents[2] / "data/perception/local.json"
+        if local_cfg.is_file():
+            cmd.extend(["--config", str(local_cfg)])
+        if session_path:
+            cmd.extend(["--calibration-session", str(session_path)])
+        self.set_status("正在启动车端 YOLOv8m + AT128 测距推理后端…")
+
+        def _after_worker(ok, msg):
+            def _apply():
+                if ok:
+                    if not self.overview_page.perception_toggle.isChecked():
+                        self.overview_page.perception_toggle.setChecked(True)
+                    self.set_status("车端 YOLOv8m + AT128 测距检测已启动")
+                else:
+                    prev = self.air_ground_page.car_yolo_toggle.blockSignals(True)
+                    self.air_ground_page.car_yolo_toggle.setChecked(False)
+                    self.air_ground_page.car_yolo_toggle.setText("启动车端YOLO")
+                    self.air_ground_page.car_yolo_toggle.blockSignals(prev)
+                    self.set_status(f"车端 YOLO 后端启动失败：{msg}")
+            QTimer.singleShot(0, _apply)
+
+        helper.run_async(cmd, "start yolo", on_done=_after_worker)
 
     def _air_ground_layout(self, fullscreen):
         if fullscreen:

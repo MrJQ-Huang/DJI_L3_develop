@@ -17,6 +17,21 @@ detect_mvs_root() {
 }
 
 export MVS_ROOT="$(detect_mvs_root)"
+if [[ -d "$MVS_ROOT/lib/64" ]]; then
+  _mvs_lib_dir="$MVS_ROOT/lib/64"
+elif [[ -d "$MVS_ROOT/lib/aarch64" ]]; then
+  _mvs_lib_dir="$MVS_ROOT/lib/aarch64"
+else
+  _mvs_lib_dir=""
+fi
+if [[ -n "$_mvs_lib_dir" ]]; then
+  export MVCAM_SDK_PATH="$MVS_ROOT"
+  export MVCAM_COMMON_RUNENV="$MVS_ROOT/lib"
+  export MVCAM_SOFTWARE_LIBENV="$MVS_ROOT/lib"
+  export MVCAM_GENICAM_CLPROTOCOL="$MVS_ROOT/lib/CLProtocol"
+  export LD_LIBRARY_PATH="$_mvs_lib_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+unset _mvs_lib_dir
 
 case "${1:-}" in
   probe|snapshot|capture)

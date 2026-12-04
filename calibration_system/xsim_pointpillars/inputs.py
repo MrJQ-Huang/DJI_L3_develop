@@ -70,18 +70,18 @@ def detection_mask(xyz, bounds=DETECTION_XY):
             & (p[:, 1] >= y0) & (p[:, 1] <= y1))
 
 
-def prepare_detection(xyz, model_from_input=None):
+def prepare_detection(xyz, model_from_input=None, bounds=DETECTION_XY):
     moved, display, counts = prepare_xyz(xyz, model_from_input)
-    model = np.ascontiguousarray(display[detection_mask(display)])
+    model = np.ascontiguousarray(display[detection_mask(display, bounds)])
     counts['display_fov'] = counts['final']
     counts['removed_detection_xy'] = len(display)-len(model)
     counts['final'] = len(model)
     return moved, display, model, counts
 
 
-def restrict_predictions(prediction):
+def restrict_predictions(prediction, bounds=DETECTION_XY):
     """Dense heads can emit empty-area proposals: enforce the requested center ROI."""
-    keep = detection_mask(prediction['pred_boxes'][:, :3])
+    keep = detection_mask(prediction['pred_boxes'][:, :3], bounds)
     return {k: v[keep] for k, v in prediction.items()}
 
 

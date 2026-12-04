@@ -20,6 +20,19 @@ from .voxel_map import DynamicAwareVoxelMap
 
 
 @dataclass(frozen=True)
+class AlignmentProgress:
+    active: bool = False
+    percent: int = 0
+    step_index: int = 0
+    total_steps: int = 6
+    title: str = '等待车端基准图'
+    detail: str = ''
+    tone: str = 'idle'
+    elapsed_s: float = 0.0
+    locked_age_s: float = 0.0
+
+
+@dataclass(frozen=True)
 class WorkbenchSnapshot:
     vehicle: VehicleSample = VehicleSample()
     uav: UavSnapshot = UavSnapshot()
@@ -33,6 +46,8 @@ class WorkbenchSnapshot:
     uav_projections: tuple = ()
     world_from_uav_optical: object = None
     diagnostic: str = ''
+    vehicle_cloud_enabled: bool = True
+    progress: AlignmentProgress = AlignmentProgress()
 
 
 class FusionRuntime:
@@ -54,11 +69,15 @@ class FusionRuntime:
         self._last_uav = ()
         self._trail = deque(maxlen=350)
         self._ceiling = None
+        self._vehicle_cloud = True
         self._world_from_ground = self._world_from_uav_optical = None
         self._last_state = None
         self._last_recorded_vehicle = None
         self._last_replay = None
         self._replay_sample = None
+        self._connect_started = None
+        self._locked_since = None
+        self._lock_duration_s = 0.0
 
     def start(self):
         if self._thread is None and not self._closed:
@@ -84,6 +103,8 @@ class FusionRuntime:
 
     def _reseed_alignment(self, initial=None, *, force=False):
         self.registration.reseed(initial, force=force)
+        self.registration.search_attempts = 0
+        self._locked_since = None
         self.voxels.clear_uav()
         self.fuser.invalidate_uav()
         self._trail.clear()
@@ -102,11 +123,15 @@ class FusionRuntime:
                 self._last_vehicle_stamp = self._last_replay = self._replay_sample = None
                 self.latest.put(WorkbenchSnapshot())
             self._last_state = None
+            self._connect_started = time.monotonic()
+            self._locked_since = None
             self.client = value
             self.client._packet_sink = self._packet
             self._reset_uav()
             self.client.start()
         elif command == 'disconnect' and self.client:
+            self._connect_started = None
+            self._locked_since = None
             self.client.request_stop()
         elif command == 'uav' and self.client:
             self.client.send(value)
@@ -138,11 +163,26 @@ class FusionRuntime:
             self.recorder = SessionRecorder(value) if value else None
             self._last_recorded_vehicle = None
         elif command == 'update_session' and self.collector:
-            self.collector.session_path = Path(value) if value else None
-            self.collector.session = self.collector._session_qt = None
-            self.collector.last_check = -float('inf')
+            new_path = Path(value) if value else None
+            if new_path != self.collector.session_path:
+                self.collector.session_path = new_path
+                self.collector.session = self.collector._session_qt = None
+                self.collector.last_check = -float('inf')
         elif command == 'xsim' and self.collector:
-            self.collector.prediction_path = Path(value)
+            self.collector.prediction_path = Path(value) if value else None
+        elif command == 'vehicle_cloud':
+            self._vehicle_cloud = bool(value)
+            if self.collector:
+                self.collector.cloud_enabled = self._vehicle_cloud
+            if not self._vehicle_cloud:
+                self.voxels.set_foreground(None, 'vehicle')
+        elif command == 'vehicle_filter' and self.collector and isinstance(value, dict):
+            if 'lidar_conf' in value:
+                self.collector.lidar_conf = float(value['lidar_conf'])
+            if 'vision_conf' in value:
+                self.collector.vision_conf = float(value['vision_conf'])
+            if 'categories' in value:
+                self.collector.allowed_categories = frozenset(value['categories'])
         elif (command == 'runtime' and self.collector
               and Path(value) != self.collector.runtime):
             from .vehicle_inputs import VehicleObservationCollector
@@ -151,6 +191,10 @@ class FusionRuntime:
             self.collector = VehicleObservationCollector(value, current.session_path, current.xsim_slot,
                                                         current.prediction_path, current.bev_path, current.qt_from_lidar)
             self.collector.camera = current.camera
+            self.collector.cloud_enabled = self._vehicle_cloud
+            self.collector.lidar_conf = current.lidar_conf
+            self.collector.vision_conf = current.vision_conf
+            self.collector.allowed_categories = current.allowed_categories
 
     def _run(self):
         diagnostic = ''
@@ -215,6 +259,106 @@ class FusionRuntime:
         fields['observations'] = [asdict(value) for value in vehicle.observations]
         self.recorder.vehicle(arrays, {'sample_time': now, 'vehicle': fields}, now)
 
+    def _build_progress(self, now, uav):
+        ref = self.registration.reference
+        ref_req = max(1, ref.frames)
+        ref_cur = ref_req if ref.ready else len(ref.pending)
+        sub_cur = len(self.registration.submap.frames)
+        attempts = self.registration.search_attempts
+        elapsed = max(0.0, now - self._connect_started) if self._connect_started is not None else 0.0
+
+        if self.registration.state == 'LOCKED' and uav.state == 'connected':
+            if self._locked_since is None:
+                self._locked_since = now
+                self._lock_duration_s = elapsed
+            locked_age = max(0.0, now - self._locked_since)
+            aln = self.registration.alignment
+            if aln is not None and aln.mode == 'forced':
+                detail = '手动给定初值锁定'
+            elif aln is not None:
+                detail = f'残差 {aln.residual_m * 100:.1f} cm · 内点 {aln.inlier_ratio:.0%} · 用时 {self._lock_duration_s:.1f}s'
+            else:
+                detail = '已锁定'
+            return AlignmentProgress(
+                active=locked_age <= 2.4, percent=100, step_index=6, total_steps=6,
+                title='步骤 6/6 · 空地全局点云配准已锁定', detail=detail,
+                tone='locked', elapsed_s=elapsed, locked_age_s=locked_age,
+            )
+
+        self._locked_since = None
+        if uav.state == 'disconnect':
+            if not ref.ready:
+                pct = int(round(100 * ref_cur / ref_req))
+                return AlignmentProgress(
+                    active=True, percent=pct, step_index=0, total_steps=6,
+                    title=f'正在建立车端静态基准图 ({ref_cur}/{ref_req} 帧)…',
+                    detail='保持车端静止 · 约 0.6s 完成地面拟合与法向提取',
+                    tone='working', elapsed_s=0.0,
+                )
+            n_pts = len(ref.target) if ref.target is not None else 0
+            return AlignmentProgress(
+                active=False, percent=100, step_index=0, total_steps=6,
+                title='车端基准图就绪 · 等待连接飞机',
+                detail=f'车端基准体素已建立 ({n_pts} 点)' if n_pts else '车端基准体素已建立',
+                tone='idle',
+            )
+        if uav.state == 'error':
+            return AlignmentProgress(
+                active=True, percent=0, step_index=1, total_steps=6,
+                title='无人机连接异常或已断开',
+                detail=(uav.message or '请检查网络与飞机电源状态')[:76],
+                tone='warn', elapsed_s=elapsed,
+            )
+        if uav.state == 'connecting':
+            pct = 8 + min(14, int(elapsed * 5.0))
+            return AlignmentProgress(
+                active=True, percent=pct, step_index=1, total_steps=6,
+                title='步骤 1/6 · 正在建立飞机 SSH 通道与唤醒机载驱动…',
+                detail=f'已等待 {elapsed:.1f}s · 正在启动机载 Mid-360 与 D435i',
+                tone='working', elapsed_s=elapsed,
+            )
+        if uav.cloud is None:
+            pct = 24 + min(16, int(elapsed * 4.0))
+            rtt = f' · RTT {uav.rtt_ms:.1f}ms' if uav.rtt_ms is not None else ''
+            return AlignmentProgress(
+                active=True, percent=pct, step_index=2, total_steps=6,
+                title='步骤 2/6 · 通道已建立 · 等待机载首帧点云与时钟同步…',
+                detail=f'已用时 {elapsed:.1f}s{rtt}',
+                tone='working', elapsed_s=elapsed,
+            )
+        if sub_cur == 0:
+            pct = 42 + min(16, int(elapsed * 3.5))
+            sync_str = '时钟已同步' if uav.cloud.clock_synchronized else '时钟对齐中'
+            return AlignmentProgress(
+                active=True, percent=pct, step_index=3, total_steps=6,
+                title='步骤 3/6 · 机载点云已到达 · FAST-LIO 惯导初始化中…',
+                detail=f'单帧 {len(uav.cloud.value)} 点 · {sync_str} · 已用时 {elapsed:.1f}s',
+                tone='working', elapsed_s=elapsed,
+            )
+        if not ref.ready or sub_cur < 2:
+            pct = 60 + int(8 * ref_cur / ref_req + 8 * min(sub_cur, 2) / 2)
+            return AlignmentProgress(
+                active=True, percent=pct, step_index=4, total_steps=6,
+                title=f'步骤 4/6 · 累积初始配准子图 (车端 {ref_cur}/{ref_req} · 机载 {sub_cur}/2 帧)…',
+                detail=f'已用时 {elapsed:.1f}s · 即将开始全局搜索',
+                tone='working', elapsed_s=elapsed,
+            )
+        pct = min(95, 78 + min(10, sub_cur) + min(7, attempts * 2))
+        if self.registration.state == 'DEGRADED':
+            return AlignmentProgress(
+                active=True, percent=pct, step_index=5, total_steps=6,
+                title='步骤 5/6 · 机载里程计短暂间隔 · 自动重连对齐中…',
+                detail=f'已用时 {elapsed:.1f}s · 子图 {sub_cur} 帧',
+                tone='warn', elapsed_s=elapsed,
+            )
+        extra = ' · 若场景对称可点“车前同向快锁”引导' if elapsed > 7.5 else ' · 对准车前共视墙角可更快锁定'
+        return AlignmentProgress(
+            active=True, percent=pct, step_index=5, total_steps=6,
+            title=f'步骤 5/6 · 全局 BBS3D + ICP 位姿对齐求解中 (第 {max(1, attempts)} 轮 · 子图 {sub_cur} 帧)…',
+            detail=f'已用时 {elapsed:.1f}s{extra}',
+            tone='working', elapsed_s=elapsed,
+        )
+
     def _step(self, now, hint):
         vehicle = self._sample(now)
         self._record(vehicle, now)
@@ -259,13 +403,15 @@ class FusionRuntime:
             self._trail.append(tuple((transform[:3, 3] + transform[:3, 2] * height).tolist()))
             if current.clock_synchronized or isinstance(self.client, ReplayUavClient):
                 self._last_uav = uav_observations(current, transform, uav.rgb, uav.camera)
-        observations = ()
+        observations = weak_observations = ()
         if reference.ready:
             from dataclasses import replace
 
             observations = tuple(replace(item, box=transformed_box(item.box, reference.world_from_lidar))
                                  for item in vehicle.observations)
-        targets = self.fuser.update(observations, self._last_uav, now)
+            weak_observations = tuple(replace(item, box=transformed_box(item.box, reference.world_from_lidar))
+                                      for item in vehicle.weak_observations)
+        targets = self.fuser.update(observations, self._last_uav, now, weak_vehicle=weak_observations)
         active_boxes = [target.box for target in targets]
         if new_vehicle and reference.ready:
             cloud = transform_points(reference.world_from_lidar, vehicle.points)
@@ -278,9 +424,10 @@ class FusionRuntime:
             self.voxels.ingest(transform_points(transform, current.value), 'uav', now,
                                (*active_boxes, *(transformed_box(box, transform) for box in raw_boxes)))
         previous = self.latest.read().map
-        if previous is None or previous.revision != self.voxels.revision or getattr(self, '_shown_ceiling', False) != self._ceiling:
-            previous = self.voxels.snapshot(self._ceiling)
-            self._shown_ceiling = self._ceiling
+        view_key = (self._ceiling, self._vehicle_cloud)
+        if previous is None or previous.revision != self.voxels.revision or getattr(self, '_shown_view_key', None) != view_key:
+            previous = self.voxels.snapshot(self._ceiling, self._vehicle_cloud)
+            self._shown_view_key = view_key
         overlays = []
         size = vehicle.projection_size
         if reference.ready and size:
@@ -298,11 +445,13 @@ class FusionRuntime:
         ground = self._world_from_ground
         if ground is not None:
             ground.setflags(write=False)
+        progress = self._build_progress(now, uav)
         self.latest.put(WorkbenchSnapshot(
             vehicle=vehicle, uav=uav, registration_state=self.registration.state,
             alignment=self.registration.alignment, map=previous, targets=targets, world_from_ground=ground,
             trail=tuple(self._trail), vehicle_projections=tuple(overlays), uav_projections=self._uav_projections,
             world_from_uav_optical=self._world_from_uav_optical, diagnostic=hint,
+            vehicle_cloud_enabled=self._vehicle_cloud, progress=progress,
         ))
 
     def close(self, timeout=8.):

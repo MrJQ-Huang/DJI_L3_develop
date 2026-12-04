@@ -1,0 +1,99 @@
+Panels:
+- Class: p450_rviz_panel/Perception
+  Name: UAV 感知控制台
+  Host: 192.168.1.11
+  Port: 22
+  User: amov
+- Class: rviz_common/Displays
+  Name: Displays
+  collapsed: true
+Visualization Manager:
+  Class: ''
+  Displays:
+  - Class: rviz_default_plugins/Grid
+    Color: 100; 110; 128
+    Name: Grid
+    Plane Cell Count: 20
+    Cell Size: 1
+    Reference Frame: <Fixed Frame>
+    Enabled: true
+    Value: true
+  - Alpha: 1
+    Autocompute Intensity Bounds: true
+    Channel Name: intensity
+    Class: rviz_default_plugins/PointCloud2
+    Color Transformer: Intensity
+    Decay Time: 0
+    Enabled: true
+    Name: MID-360S
+    Position Transformer: XYZ
+    Selectable: true
+    Size (Pixels): 3
+    Size (m): 0.03
+    Style: Points
+    Topic:
+      Depth: 1
+      Durability Policy: Volatile
+      History Policy: Keep Last
+      Reliability Policy: Best Effort
+      Value: /p450_sensors/lidar
+    Use Fixed Frame: true
+    Use rainbow: true
+    Value: true
+  - Class: rviz_default_plugins/Image
+    Enabled: true
+    Name: RealSense RGB
+    Topic:
+      Depth: 1
+      Durability Policy: Volatile
+      History Policy: Keep Last
+      Reliability Policy: Best Effort
+      Value: /p450_sensors/realsense/image_raw
+    Transport Hint: raw
+    Value: true
+  - Class: rviz_default_plugins/MarkerArray
+    Name: 3D 人体跟踪
+    Enabled: true
+    Value: true
+    Topic:
+      Value: /p450_sensors/lidar_people
+      Depth: 1
+      Durability Policy: Volatile
+      History Policy: Keep Last
+      Reliability Policy: Best Effort
+  - Class: rviz_default_plugins/MarkerArray
+    Name: P450 机体与相机视锥
+    Enabled: true
+    Value: true
+    Topic:
+      Value: /p450_sensors/uav_ego
+      Depth: 4
+      Durability Policy: Volatile
+      History Policy: Keep Last
+      Reliability Policy: Best Effort
+  Enabled: true
+  Global Options:
+    Background Color: 23; 28; 37
+    Fixed Frame: uav_ground_frame
+    Frame Rate: 30
+  Tools:
+  - Class: rviz_default_plugins/Interact
+  - Class: rviz_default_plugins/MoveCamera
+  - Class: rviz_default_plugins/Select
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Distance: 7.5
+      Focal Point:
+        X: 0
+        Y: 0
+        Z: 0.55
+      Name: Current View
+      Pitch: 0.68
+      Target Frame: <Fixed Frame>
+      Yaw: 3.75
+Window Geometry:
+  Width: 1760
+  Height: 920
+  X: 130
+  Y: 110

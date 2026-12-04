@@ -12,7 +12,7 @@ from calibration_system.perception.fusion.history import CloudHistoryError, load
 from calibration_system.perception.runtime.exchange import LatestFrameExchange
 from calibration_system.xsim_pointpillars.inputs import rigid_transform
 
-from .object_fusion import Observation, transformed_box, vehicle_merge
+from .object_fusion import Observation, categories_compatible, rescue_weak_lidar_with_2d, transformed_box, vehicle_merge
 from .registration import inverse, transform_points
 
 
@@ -39,6 +39,7 @@ class VehicleSample:
     camera_size: tuple = ()
     camera_serial: str | None = None
     image_serial: str | None = None
+    weak_observations: tuple = ()
 
     @property
     def projection_size(self):
@@ -83,6 +84,10 @@ class VehicleObservationCollector:
         self.bev_path = Path(bev_path) if bev_path else None
         self.qt_from_lidar = rigid_transform(qt_from_lidar) if qt_from_lidar is not None else None
         self.camera = 'cam1'
+        self.cloud_enabled = True
+        self.lidar_conf = .25
+        self.vision_conf = .25
+        self.allowed_categories = frozenset(('person', 'vehicle', 'cyclist'))
         self._session_qt = None
 
     def calibration(self, now):
@@ -119,25 +124,50 @@ class VehicleObservationCollector:
         except (OSError, ValueError, IndexError):
             return {}
 
-    def lidar_detections(self, now):
+    def lidar_detections_with_weak(self, now):
         available = []
         observations = []
+        weak_observations = []
+        weak_floor = min(self.lidar_conf, max(.18, self.lidar_conf * .55))
         frame = self.xsim_slot.read() if self.xsim_slot is not None else None
-        row = frame.record if frame is not None else self._json(
-            self.prediction_path, self.prediction_path is not None and self.prediction_path.suffix == '.jsonl')
+        if frame is not None:
+            row = frame.record
+        elif self.prediction_path is not None:
+            row = self._json(self.prediction_path, self.prediction_path.suffix == '.jsonl')
+        else:
+            row = self._json(self.runtime / 'xsim_live.json')
+            if row.get('state') == 'stopped':
+                row = {}
         stamp = row.get('source', {}).get('received_monotonic')
-        if isinstance(stamp, (int, float)) and -.02 <= now - stamp <= .5:
+        if isinstance(stamp, (int, float)) and -.05 <= now - stamp <= .65:
             lidar_from_model = inverse(rigid_transform(row.get('model_from_input')))
             available.append('XSIM')
+            candidates = []
             for index, (box, score, label) in enumerate(zip(row.get('pred_boxes', []), row.get('pred_scores', []),
-                                                           row.get('pred_labels', []))):
-                if label in PILLAR_CLASSES and len(box) == 7 and np.isfinite(box).all() and min(box[3:6]) > 0 and score >= .25:
-                    observations.append(Observation(transformed_box(box, lidar_from_model), PILLAR_CLASSES[label],
-                                                    float(score), stamp, 'lidar', .15, source_id=f'xsim{index}'))
+                                                            row.get('pred_labels', []))):
+                category = PILLAR_CLASSES.get(label)
+                if (category in self.allowed_categories and len(box) == 7
+                        and np.isfinite(box).all() and min(box[3:6]) > 0 and score >= weak_floor):
+                    candidates.append((float(score), index, category, transformed_box(box, lidar_from_model)))
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            for score, index, category, world_box in candidates:
+                min_sep = 1.6 if category == 'vehicle' else .65
+                pool = (*observations, *weak_observations)
+                if any(categories_compatible(existing.category, category,
+                                             float(np.linalg.norm(np.subtract(existing.box[:2], world_box[:2]))))
+                       and np.linalg.norm(np.subtract(existing.box[:2], world_box[:2])) < min_sep
+                       for existing in pool):
+                    continue
+                obs = Observation(world_box, category, score, stamp,
+                                  'lidar', .15, source_id=f'xsim{index}')
+                if score >= self.lidar_conf:
+                    observations.append(obs)
+                else:
+                    weak_observations.append(obs)
         row = self._json(self.bev_path)
         stamp = row.get('capture_timestamp')
         if (row.get('state') == 'ready' and row.get('capture_clock_domain') == 'host_monotonic'
-                and isinstance(stamp, (int, float)) and -.02 <= now - stamp <= .5):
+                and isinstance(stamp, (int, float)) and -.05 <= now - stamp <= .65):
             # A model-reference output needs its explicit inverse calibration in metres.
             matrix = row.get('T_at128_from_model')
             if matrix is None and row.get('coordinate_frame') in ('AT128', 'at128_lidar'):
@@ -149,32 +179,46 @@ class VehicleObservationCollector:
                 for index, (box, score, label) in enumerate(zip(row.get('boxes', []), row.get('scores', []),
                                                                row.get('labels', []))):
                     category = class_name(classes[label]) if isinstance(label, int) and 0 <= label < len(classes) else class_name(label)
-                    if category and len(box) >= 7 and np.isfinite(box[:7]).all() and min(box[3:6]) > 0 and score >= .25:
+                    if (category in self.allowed_categories and len(box) >= 7
+                            and np.isfinite(box[:7]).all() and min(box[3:6]) > 0 and score >= weak_floor):
                         value = Observation(transformed_box(box, matrix), category,
                                             float(score), stamp, 'lidar', .25, source_id=f'bev{index}')
+                        target_list = observations if score >= self.lidar_conf else weak_observations
                         if all(item.category != category or np.linalg.norm(np.subtract(item.box[:2], value.box[:2])) > .8
-                               for item in observations):
-                            observations.append(value)
+                               for item in (*observations, *weak_observations)):
+                            target_list.append(value)
+        return observations, weak_observations, available
+
+    def lidar_detections(self, now):
+        observations, _weak, available = self.lidar_detections_with_weak(now)
         return observations, available
 
     def _vision(self, camera, result, session):
         if session is None or session.measurement_errors(camera, 'AT128'):
-            return []
+            return [], []
         lidar_from_camera = inverse(session.transform(camera, 'AT128'))
         values = []
+        unranged = []
+        stamp = result['received_monotonic']
+        unranged_floor = max(.35, self.vision_conf)
         for item in result.get('detections', ()):
             category = class_name(item.get('class_name', item.get('label')))
-            position = item.get('position_m')
-            if category is None or position is None or not np.isfinite(position).all() or item.get('lidar_id') != 'AT128':
+            if category not in self.allowed_categories:
                 continue
-            size = SIZES[category]
-            # The distance estimate is a surface cluster, with a larger position variance.
-            center = lidar_from_camera[:3, :3] @ position + lidar_from_camera[:3, 3]
-            values.append(Observation((*center.tolist(), *size, 0.), category,
-                                      float(item.get('confidence', item.get('score', 0.))),
-                                      result['received_monotonic'], 'cam+range', .35,
-                                      camera, tuple(item['bbox_xyxy']), item.get('track_id')))
-        return values
+            score = float(item.get('confidence', item.get('score', 0.)))
+            bbox = item.get('bbox_xyxy')
+            position = item.get('position_m')
+            has_3d = position is not None and np.isfinite(position).all() and item.get('lidar_id') == 'AT128'
+            if has_3d and score >= self.vision_conf:
+                size = SIZES[category]
+                # The distance estimate is a surface cluster, with a larger position variance.
+                center = lidar_from_camera[:3, :3] @ position + lidar_from_camera[:3, 3]
+                values.append(Observation((*center.tolist(), *size, 0.), category,
+                                          score, stamp, 'cam+range', .35,
+                                          camera, tuple(bbox), item.get('track_id')))
+            elif not has_3d and score >= unranged_floor and bbox is not None and len(bbox) >= 4 and np.isfinite(bbox[:4]).all():
+                unranged.append((camera, category, score, tuple(bbox[:4]), stamp, item.get('track_id')))
+        return values, unranged
 
     @staticmethod
     def _matches_profile(cloud, model, session):
@@ -190,21 +234,22 @@ class VehicleObservationCollector:
         points = secondary = None
         stamp = None
         messages, available = [], []
-        try:
-            cloud = load_nearest_cloud(self.runtime / 'clouds', 'AT128', timestamp=now, max_time_delta_s=.5, now=now)
-            if self._matches_profile(cloud, 'AT128', session):
-                points, stamp = cloud_array(cloud), cloud.timestamp
-                available.append('AT128')
-            qt_transform = self.qt_from_lidar if self.qt_from_lidar is not None else self._session_qt
-            if qt_transform is not None:
-                qt = load_nearest_cloud(self.runtime / 'clouds', 'QT128', timestamp=stamp or now, now=now)
-                if self._matches_profile(qt, 'QT128', session):
-                    secondary = transform_points(qt_transform, cloud_array(qt))
-                    secondary.setflags(write=False)
-                    available.append('QT128')
-        except (CloudHistoryError, ValueError) as error:
-            messages.append(str(error))
-        vision, detection_rows = [], ()
+        if self.cloud_enabled:
+            try:
+                cloud = load_nearest_cloud(self.runtime / 'clouds', 'AT128', timestamp=now, max_time_delta_s=.5, now=now)
+                if self._matches_profile(cloud, 'AT128', session):
+                    points, stamp = cloud_array(cloud), cloud.timestamp
+                    available.append('AT128')
+                qt_transform = self.qt_from_lidar if self.qt_from_lidar is not None else self._session_qt
+                if qt_transform is not None:
+                    qt = load_nearest_cloud(self.runtime / 'clouds', 'QT128', timestamp=stamp or now, now=now)
+                    if self._matches_profile(qt, 'QT128', session):
+                        secondary = transform_points(qt_transform, cloud_array(qt))
+                        secondary.setflags(write=False)
+                        available.append('QT128')
+            except (CloudHistoryError, ValueError) as error:
+                messages.append(str(error))
+        vision, unranged_2d, detection_rows = [], [], ()
         image = image_stamp = image_serial = None
         transform, k, coeff = None, (), ()
         size, serial = (), None
@@ -223,7 +268,9 @@ class VehicleObservationCollector:
                     continue
                 result = self.exchange.read_result(request, now=now)
                 if result is not None:
-                    vision.extend(self._vision(camera, result, session))
+                    ranged, unranged = self._vision(camera, result, session)
+                    vision.extend(ranged)
+                    unranged_2d.extend(unranged)
                     if 'YOLO' not in available:
                         available.append('YOLO')
                 if camera == self.camera:
@@ -238,7 +285,19 @@ class VehicleObservationCollector:
                                                for d in (result or {}).get('detections', ()))
             except (OSError, ValueError, KeyError, TypeError):
                 continue
-        lidar, extras = self.lidar_detections(now)
-        return VehicleSample(stamp, points, secondary, vehicle_merge(vision, lidar), self.camera,
+        lidar, weak_lidar, extras = self.lidar_detections_with_weak(now)
+        rescued, rem_weak = rescue_weak_lidar_with_2d(weak_lidar, unranged_2d, session)
+        merged = vehicle_merge(vision, [*lidar, *rescued])
+        if rem_weak and merged:
+            rem_weak = tuple(
+                w for w in rem_weak
+                if all(
+                    not categories_compatible(m.category, w.category, float(np.linalg.norm(np.subtract(m.box[:2], w.box[:2]))))
+                    or np.linalg.norm(np.subtract(m.box[:2], w.box[:2])) >= .65
+                    for m in merged
+                )
+            )
+        return VehicleSample(stamp, points, secondary, merged, self.camera,
                              image, image_stamp, transform, k, coeff, detection_rows,
-                             tuple(available + extras), ' · '.join(messages), size, serial, image_serial)
+                             tuple(available + extras), ' · '.join(messages), size, serial, image_serial,
+                             rem_weak)

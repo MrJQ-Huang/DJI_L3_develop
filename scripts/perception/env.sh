@@ -30,7 +30,15 @@ if ! _perception_lifecycle_only "$@" &&
   unset _perception_selection _perception_selected_paths
 fi
 unset -f _perception_lifecycle_only
-export PERCEPTION_PYTHON="${PERCEPTION_PYTHON:-$_perception_root/.venv-perception/bin/python}"
+if [[ -z "${PERCEPTION_PYTHON:-}" ]]; then
+  if [[ -x "$_perception_root/.venv-perception/bin/python" ]]; then
+    export PERCEPTION_PYTHON="$_perception_root/.venv-perception/bin/python"
+  elif [[ -x "$_perception_root/data/perception/venv/bin/python" ]]; then
+    export PERCEPTION_PYTHON="$_perception_root/data/perception/venv/bin/python"
+  else
+    export PERCEPTION_PYTHON="$_perception_root/.venv-perception/bin/python"
+  fi
+fi
 export PERCEPTION_MODEL="${PERCEPTION_MODEL:-$_perception_root/data/perception/models/yolov8m.pt}"
 export YOLO_CONFIG_DIR="${YOLO_CONFIG_DIR:-$_perception_root/data/perception/ultralytics}"
 export MPLCONFIGDIR="${MPLCONFIGDIR:-$_perception_root/data/perception/matplotlib}"

@@ -1,0 +1,36 @@
+/**:
+  ros__parameters:
+    common.uav_id: 1
+    common.lid_topic: /livox/lidar
+    common.imu_topic: /livox/imu
+    common.time_sync_en: false
+    common.time_offset_lidar_to_imu: 0.0
+    preprocess.lidar_type: 1
+    preprocess.scan_line: 4
+    preprocess.blind: 0.3
+    feature_extract_enable: false
+    point_filter_num: 3
+    max_iteration: 3
+    filter_size_surf: 0.20
+    filter_size_map: 0.20
+    cube_side_length: 1000.0
+    mapping.fov_degree: 360.0
+    mapping.det_range: 100.0
+    mapping.acc_cov: 0.1
+    mapping.gyr_cov: 0.1
+    mapping.b_acc_cov: 0.0001
+    mapping.b_gyr_cov: 0.0001
+    mapping.extrinsic_est_en: false
+    # Livox driver rotates its points by Ry(+10 deg). IMU messages retain
+    # the native axes. Undo the driver rotation and retain the factory offset.
+    mapping.extrinsic_R: [0.984807753012208, 0.0, -0.17364817766693033,
+                         0.0, 1.0, 0.0,
+                         0.17364817766693033, 0.0, 0.984807753012208]
+    mapping.extrinsic_T: [-0.011, -0.02329, 0.04412]
+    publish.path_en: false
+    publish.scan_publish_en: true
+    publish.dense_publish_en: false
+    publish.scan_bodyframe_pub_en: true
+    pcd_save.pcd_save_en: false
+    pcd_save.interval: -1
+    runtime_pos_log_enable: false
