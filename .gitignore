@@ -32,3 +32,9 @@ drivers/ars548_nebula/config/corner_reflector.local.yaml
 *.onnx
 *.engine
 *.safetensors
+
+# X30 + AMOV joint perception local runtime artifacts
+dog_with_amov_Demo/.venv_export/
+dog_with_amov_Demo/.wheels_cp38/
+dog_with_amov_Demo/data/
+dog_with_amov_Demo/models/*.onnx

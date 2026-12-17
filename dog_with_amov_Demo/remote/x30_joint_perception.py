@@ -1,0 +1,813 @@
+#!/usr/bin/env python3
+"""Onboard Air-Ground Joint Perception Master Node running on JueYing X30 (.106).
+
+X30 (.106) acts as the MAIN joint perception computer:
+  1. Ingests X30's live 360-deg LiDAR (/lidar_points) + SLAM TF (map -> base_link -> lidar_link)
+     and runs onboard OpenVINO INT8 PointPillars / CenterPoint 3D pedestrian detection.
+  2. Connects directly over X30's 5GHz Wi-Fi hotspot (X30021369_5G) to AMOV P450 (192.168.1.50),
+     pulling AMOV's live FAST-LIO deskewed registration_cloud + onboard TensorRT 3D pedestrian tracks
+     via P45E v2.1.
+  3. Runs Gravity-Constrained BBS3D + Point-to-Plane ICP global registration (RegistrationEngine)
+     and cross-platform target fusion (GlobalAirGroundObjectFuser) directly onboard X30 (.106).
+  4. Streams synchronized unified-frame (dog_cloud, aligned_amov_cloud, fused_targets, status)
+     with credit-based flow control for zero-lag RViz2 visualization.
+"""
+
+import argparse
+from collections import deque
+from datetime import datetime
+import json
+import math
+import os
+from pathlib import Path
+import sys
+import threading
+import time
+
+# Force single-thread BLAS/OMP before importing numpy/scipy/openvino to protect X30 localization_rosnode
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+SITE_PKGS = SCRIPT_DIR / "site-packages"
+if SITE_PKGS.is_dir() and str(SITE_PKGS) not in sys.path:
+    sys.path.insert(0, str(SITE_PKGS))
+if "/opt/ros/noetic/lib/python3/dist-packages" not in sys.path:
+    sys.path.insert(1 if SITE_PKGS.is_dir() else 0, "/opt/ros/noetic/lib/python3/dist-packages")
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import numpy as np
+from scipy.spatial.transform import Rotation
+import rospy
+import tf2_ros
+from nav_msgs.msg import Odometry
+from sensor_msgs.msg import PointCloud2
+
+from air_ground_core.object_fusion import (
+    CO_OBSERVED,
+    GlobalAirGroundObjectFuser,
+    Observation,
+    UAV_BLIND_SPOT,
+    VEHICLE_ONLY,
+    format_target_badge,
+    transformed_box,
+    uav_observations,
+)
+from air_ground_core.registration import (
+    RegistrationEngine,
+    VehicleStaticReference,
+    rigid,
+    transform_points,
+    yaw_transform,
+)
+from air_ground_core.uav_client import SshOptions, UavSnapshot, UavStreamClient
+from onboard_detector import (
+    DogGroundNormalizer,
+    OpenVinoCenterPointDetector,
+    OpenVinoPointPillarsDetector,
+    PedestrianTracker3D,
+    count_points_in_boxes,
+)
+from wire_stream import pack_joint_frame, pack_status
+from x30_cloud_sender import extract_xyzi_and_end_ns
+
+
+def pose_to_matrix(xyz, quat_xyzw) -> np.ndarray:
+    q = np.asarray(quat_xyzw, dtype=np.float64)
+    qn = float(np.linalg.norm(q))
+    if qn < 1e-8 or not np.isfinite(qn):
+        rot = np.eye(3)
+    else:
+        rot = Rotation.from_quat(q / qn).as_matrix()
+    return rigid(rot, xyz)
+
+
+def matrix_to_xyz_quat(mat: np.ndarray):
+    rot = Rotation.from_matrix(mat[:3, :3])
+    xyz = [float(v) for v in mat[:3, 3]]
+    quat = [float(v) for v in rot.as_quat()]
+    yaw_d, pitch_d, roll_d = [float(v) for v in rot.as_euler("ZYX", degrees=True)]
+    rpy_deg = [round(roll_d, 2), round(pitch_d, 2), round(yaw_d, 2)]
+    return xyz, quat, rpy_deg
+
+
+class JointSessionRecorder:
+    """Records joint air-ground fused pedestrian targets locally on X30 SSD."""
+
+    def __init__(self, base_dir: Path, dog_model: str, uav_host: str):
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self.session_id = f"joint_{ts}_{os.getpid() % 10000:04d}"
+        self.session_dir = Path(base_dir) / "joint_sessions" / self.session_id
+        self.session_dir.mkdir(parents=True, exist_ok=True)
+        manifest = {
+            "schema_version": 1,
+            "session_id": self.session_id,
+            "created_at": datetime.now().isoformat(),
+            "master_host": "x30-perception (192.168.1.106)",
+            "uav_host": uav_host,
+            "dog_model": dog_model,
+            "unified_frame": "map",
+        }
+        (self.session_dir / "manifest.json").write_text(
+            json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        self._fp = (self.session_dir / "joint_targets.jsonl").open("w", encoding="utf-8", buffering=1)
+        self._lock = threading.Lock()
+
+    def write(self, record: dict):
+        line = json.dumps(record, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+        with self._lock:
+            self._fp.write(line + "\n")
+
+    def close(self):
+        with self._lock:
+            try:
+                self._fp.close()
+            except Exception:
+                pass
+
+
+class X30JointPerceptionMaster:
+    def __init__(self, binary_out, args):
+        self.out = binary_out
+        self.out_lock = threading.Lock()
+        self.args = args
+        self.running = True
+
+        # 1. Dog onboard 3D pedestrian detector
+        model_dir = Path(args.model_dir)
+        if args.model == "centerpoint":
+            self.detector = OpenVinoCenterPointDetector(model_dir, grid_hw=320, num_threads=args.threads)
+            grid_tag = "320x320_fp32"
+        else:
+            hw = (320, 168) if args.grid == "320" else (256, 136)
+            self.detector = OpenVinoPointPillarsDetector(
+                model_dir, grid_hw=hw, use_int8=not args.fp32, num_threads=args.threads
+            )
+            grid_tag = f"{hw[0]}x{hw[1]}_{self.detector.precision}"
+        self.dog_model_label = f"{args.model}:{grid_tag}"
+        self.normalizer = DogGroundNormalizer()
+        self.dog_tracker = PedestrianTracker3D(assoc_gate_m=1.40, max_coast_s=0.80, min_hits=args.min_hits)
+
+        # 2. Air-Ground registration & global target fuser (running directly on X30 .106!)
+        self.reference = VehicleStaticReference(frames=6, omnidirectional=True, max_radius_m=16.5)
+        self.registration = RegistrationEngine(reference=self.reference, stationary=args.uav_stationary)
+        self.fuser = GlobalAirGroundObjectFuser()
+
+        # 3. AMOV Wi-Fi P45E v2.1 client
+        self.ssh_opts = SshOptions(
+            host=args.uav_host,
+            port=args.uav_port,
+            user=args.uav_user,
+            key_path=args.uav_key,
+            known_hosts=args.known_hosts,
+            route_check=True,
+        )
+        self.uav_client = None
+        self._uav_config_sent = False
+        self._last_uav_connect_try = -1e9
+        self._last_uav_stamp_ns = None
+        self._world_from_uav_ground = None
+        self._dog_trail = deque(maxlen=400)
+        self._dog_distance_m = 0.0
+        self._uav_trail = deque(maxlen=400)
+        self._uav_distance_m = 0.0
+        self._latest_uav_obs = ()
+        self._lock_started_mono = time.monotonic()
+        self._locked_at_mono = None
+
+        self.recorder = (
+            JointSessionRecorder(Path(args.record_dir), self.dog_model_label, args.uav_host)
+            if not args.no_record
+            else None
+        )
+
+        # Shared slots
+        self.dog_lock = threading.Lock()
+        self.latest_dog_scan = None  # (xyzi, scan_end_ns, header_ns, recv_mono, pose_valid, T_map_lidar, T_map_base)
+
+        self.infer_cond = threading.Condition()
+        self.latest_infer_scan = None
+
+        self.det_lock = threading.Lock()
+        self.latest_dog_tracked = []
+        self.latest_dog_raw_boxes_base = []  # (box7_base, score, mono_stamp)
+        self.latest_dog_infer_ms = 0.0
+        self.latest_floor_z = -0.11
+        self.latest_floor_state = "HOLD"
+        self.detect_seq = 0
+
+        self.stream_cond = threading.Condition()
+        self.latest_joint_packet = None
+        self.sent_seq = 0
+        self.last_acked_seq = 0
+
+        # ROS 1 subscribers on X30
+        self.tf_buffer = tf2_ros.Buffer(cache_time=rospy.Duration(5.0))
+        self.tf_listener = tf2_ros.TransformListener(self.tf_buffer)
+        self.odom_lock = threading.Lock()
+        self.latest_odom = None
+        self.odom_sub = rospy.Subscriber("/odom", Odometry, self._on_odom, queue_size=5)
+        self.cloud_sub = rospy.Subscriber(
+            args.topic, PointCloud2, self._on_dog_cloud, queue_size=1, buff_size=16 * 1024 * 1024
+        )
+
+    def _write_packet(self, data: bytes):
+        if self.out is None:
+            return
+        with self.out_lock:
+            self.out.write(data)
+            self.out.flush()
+
+    def _on_odom(self, msg: Odometry):
+        stamp_ns = int(msg.header.stamp.to_nsec())
+        if stamp_ns <= 0:
+            return
+        p = msg.pose.pose.position
+        q = msg.pose.pose.orientation
+        with self.odom_lock:
+            self.latest_odom = (
+                stamp_ns,
+                [float(p.x), float(p.y), float(p.z)],
+                [float(q.x), float(q.y), float(q.z), float(q.w)],
+            )
+
+    def _lookup_dog_transforms(self, scan_end_ns: int):
+        """Return (pose_valid, xyz_base, quat_base, T_map_from_lidar, T_map_from_base)."""
+        t_query = (
+            rospy.Time(scan_end_ns // 1_000_000_000, scan_end_ns % 1_000_000_000)
+            if scan_end_ns > 0
+            else rospy.Time(0)
+        )
+        T_base_lidar = np.eye(4)
+        try:
+            tr_bl = self.tf_buffer.lookup_transform("base_link", "lidar_link", rospy.Time(0))
+            tl, ql = tr_bl.transform.translation, tr_bl.transform.rotation
+            T_base_lidar = pose_to_matrix([tl.x, tl.y, tl.z], [ql.x, ql.y, ql.z, ql.w])
+        except Exception:
+            pass
+
+        for t_try, dur in ((t_query, rospy.Duration(0.012)), (rospy.Time(0), rospy.Duration(0.0))):
+            try:
+                tr = self.tf_buffer.lookup_transform("map", "base_link", t_try, dur)
+                t, q = tr.transform.translation, tr.transform.rotation
+                xyz = [float(t.x), float(t.y), float(t.z)]
+                quat = [float(q.x), float(q.y), float(q.z), float(q.w)]
+                T_map_base = pose_to_matrix(xyz, quat)
+                return True, xyz, quat, T_map_base @ T_base_lidar, T_map_base
+            except Exception:
+                continue
+
+        with self.odom_lock:
+            odom = self.latest_odom
+        if odom is not None:
+            _, xyz, quat = odom
+            T_map_base = pose_to_matrix(xyz, quat)
+            return True, xyz, quat, T_map_base @ T_base_lidar, T_map_base
+
+        return False, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], T_base_lidar, np.eye(4)
+
+    def _on_dog_cloud(self, msg: PointCloud2):
+        recv_mono = time.monotonic()
+        try:
+            xyzi, scan_end_ns = extract_xyzi_and_end_ns(msg)
+        except Exception as exc:
+            sys.stderr.write(f"[x30_joint] extract error: {exc}\n")
+            return
+        pose_valid, xyz, quat, T_map_lidar, T_map_base = self._lookup_dog_transforms(scan_end_ns)
+        scan = (xyzi, scan_end_ns, int(msg.header.stamp.to_nsec()), recv_mono, pose_valid, xyz, quat, T_map_lidar, T_map_base)
+        with self.dog_lock:
+            self.latest_dog_scan = scan
+        with self.infer_cond:
+            self.latest_infer_scan = scan
+            self.infer_cond.notify_all()
+
+    def dog_inference_loop(self):
+        try:
+            os.nice(15)
+        except Exception:
+            pass
+        try:
+            if hasattr(os, "sched_setaffinity") and self.args.pin_cpus:
+                cpus = {int(c) for c in self.args.pin_cpus.split(",") if c.strip()}
+                if cpus:
+                    os.sched_setaffinity(0, cpus)
+        except Exception:
+            pass
+
+        min_period_s = 1.0 / max(0.5, float(self.args.detect_hz))
+        while self.running and not rospy.is_shutdown():
+            t_start = time.monotonic()
+            with self.infer_cond:
+                while self.running and self.latest_infer_scan is None:
+                    self.infer_cond.wait(timeout=0.2)
+                    if rospy.is_shutdown():
+                        return
+                if not self.running:
+                    return
+                scan = self.latest_infer_scan
+                self.latest_infer_scan = None
+
+            xyzi, scan_end_ns, _, recv_mono, pose_valid, xyz, quat, _, _ = scan
+            t0 = time.monotonic()
+            now_stamp_s = (scan_end_ns * 1e-9) if scan_end_ns > 0 else recv_mono
+            ground_xyzi, r_lvl_base, floor_z, floor_state = self.normalizer.process(
+                xyzi, quat if pose_valid else None, now_s=t0
+            )
+            if floor_state != "INVALID" and len(ground_xyzi) >= 20:
+                boxes_g = self.detector.detect_ground(
+                    ground_xyzi,
+                    confidence=min(0.20, self.args.conf * 0.7),
+                    min_points_in_box=self.args.min_box_points,
+                )
+                strong_mask = boxes_g[:, 7] >= self.args.conf if len(boxes_g) > 0 else np.zeros(0, dtype=bool)
+                strong_boxes_g = boxes_g[strong_mask] if len(boxes_g) > 0 else boxes_g
+                pt_counts = count_points_in_boxes(ground_xyzi[:, :3], strong_boxes_g) if len(strong_boxes_g) > 0 else []
+            else:
+                boxes_g = np.empty((0, 8), dtype=np.float32)
+                strong_boxes_g = boxes_g
+                pt_counts = []
+
+            tracked = self.dog_tracker.update(
+                strong_boxes_g, pt_counts, now_stamp_s, r_lvl_base, floor_z, pose_valid, xyz, quat
+            )
+
+            # Convert all candidate boxes_g (including weak boxes for cross-platform cooperative rescue) to base_link
+            r_base_lvl = r_lvl_base.T
+            raw_base = []
+            for row in boxes_g:
+                xg, yg, zg, dx, dy, dz, yaw_g, score = [float(v) for v in row]
+                p_lvl = np.array([xg, yg, zg + floor_z], dtype=np.float64)
+                p_base = r_base_lvl @ p_lvl
+                dir_base = r_base_lvl @ np.array([math.cos(yaw_g), math.sin(yaw_g), 0.0], dtype=np.float64)
+                yaw_base = math.atan2(float(dir_base[1]), float(dir_base[0]))
+                raw_base.append(((float(p_base[0]), float(p_base[1]), float(p_base[2]), dx, dy, dz, yaw_base), score, recv_mono))
+
+            infer_ms = (time.monotonic() - t0) * 1000.0
+            self.detect_seq += 1
+            with self.det_lock:
+                self.latest_dog_tracked = tracked
+                self.latest_dog_raw_boxes_base = raw_base
+                self.latest_dog_infer_ms = infer_ms
+                self.latest_floor_z = floor_z
+                self.latest_floor_state = floor_state
+
+            elapsed = time.monotonic() - t_start
+            if elapsed < min_period_s:
+                time.sleep(min_period_s - elapsed)
+
+    def _ensure_uav_connected(self, now: float) -> UavSnapshot:
+        if self.uav_client is None:
+            self.uav_client = UavStreamClient(self.ssh_opts, decode_images=False)
+            self._uav_config_sent = False
+            self._last_uav_connect_try = now
+            self._lock_started_mono = now
+            self.uav_client.start()
+            return self.uav_client.latest.read()
+
+        snap = self.uav_client.latest.read()
+        if snap.state in ("disconnect", "error") and (now - self._last_uav_connect_try) >= 2.5:
+            sys.stderr.write(f"[x30_joint] AMOV state={snap.state} ({snap.message}); reconnecting to {self.args.uav_host}...\n")
+            sys.stderr.flush()
+            try:
+                self.uav_client.close(timeout=2.0)
+            except Exception:
+                pass
+            self.uav_client = UavStreamClient(self.ssh_opts, decode_images=False)
+            self._uav_config_sent = False
+            self._last_uav_connect_try = now
+            self._lock_started_mono = now
+            self._last_uav_stamp_ns = None
+            self.uav_client.start()
+            snap = self.uav_client.latest.read()
+
+        if snap.state == "connected" and not self._uav_config_sent:
+            try:
+                self.uav_client.send({
+                    "cmd": "set_config",
+                    "enabled": True,
+                    "map_stream": True,
+                    "lidar_backend": self.args.uav_lidar_model,
+                    "lidar_conf": self.args.uav_conf,
+                })
+                self._uav_config_sent = True
+                sys.stderr.write(f"[x30_joint] Connected to AMOV ({self.args.uav_host}) P45E v2.1; enabled map_stream + {self.args.uav_lidar_model}\n")
+                sys.stderr.flush()
+            except Exception as exc:
+                sys.stderr.write(f"[x30_joint] Failed sending set_config to AMOV: {exc}\n")
+        return snap
+
+    def _downsample_cloud(self, pts: np.ndarray, max_pts: int, max_r: float = 26.0) -> np.ndarray:
+        if pts is None or len(pts) == 0 or max_pts <= 0:
+            return np.empty((0, 4), dtype=np.float32)
+        valid = np.isfinite(pts[:, :3]).all(axis=1)
+        if max_r > 0:
+            r2 = pts[:, 0] * pts[:, 0] + pts[:, 1] * pts[:, 1]
+            valid &= (r2 <= max_r * max_r) & (pts[:, 2] >= -0.6) & (pts[:, 2] <= 3.6)
+        roi = pts[valid]
+        if len(roi) > max_pts:
+            step = max(1, len(roi) // max_pts)
+            roi = roi[::step][:max_pts]
+        if roi.shape[1] == 3:
+            roi = np.column_stack((roi, np.zeros(len(roi), dtype=np.float32)))
+        return np.ascontiguousarray(roi[:, :4], dtype=np.float32)
+
+    def joint_coordinator_loop(self):
+        period_s = 1.0 / max(2.0, float(self.args.stream_hz))
+        last_dog_recv = None
+        last_log = time.monotonic()
+
+        while self.running and not rospy.is_shutdown():
+            t0 = time.monotonic()
+            uav = self._ensure_uav_connected(t0)
+
+            with self.dog_lock:
+                dog_scan = self.latest_dog_scan
+            with self.det_lock:
+                dog_tracked = list(self.latest_dog_tracked)
+                dog_raw_base = list(self.latest_dog_raw_boxes_base)
+                dog_infer_ms = self.latest_dog_infer_ms
+                floor_z = self.latest_floor_z
+                floor_state = self.latest_floor_state
+
+            # 1. Update Dog static reference map in X30's SLAM map frame
+            dog_pts_world = np.empty((0, 4), dtype=np.float32)
+            T_world_from_base = np.eye(4)
+            dog_raw_count = 0
+
+            if dog_scan is not None:
+                xyzi, scan_end_ns, header_ns, recv_mono, pose_valid, xyz_b, quat_b, T_map_lidar, T_map_base = dog_scan
+                dog_raw_count = int(len(xyzi))
+                pts_map = transform_points(T_map_lidar, xyzi)
+                boxes_map = [transformed_box(b7, T_map_base) for b7, sc, _ in dog_raw_base if sc >= self.args.conf]
+
+                if recv_mono != last_dog_recv:
+                    last_dog_recv = recv_mono
+                    if not self.reference.ready:
+                        if self.reference.add(pts_map, boxes_map):
+                            n_ref = len(self.reference.target) if self.reference.target is not None else 0
+                            sys.stderr.write(f"[x30_joint] Dog 360-deg static reference READY ({n_ref} pts)\n")
+                            sys.stderr.flush()
+
+                T_world_from_map = (
+                    self.reference.world_from_lidar
+                    if self.reference.ready and self.reference.world_from_lidar is not None
+                    else rigid(None, [0.0, 0.0, -floor_z])
+                )
+                T_world_from_base = T_world_from_map @ T_map_base
+                T_world_from_lidar = T_world_from_map @ T_map_lidar
+                dog_pts_world = transform_points(T_world_from_lidar, xyzi)
+
+            # 2. Tick RegistrationEngine & ingest AMOV cloud
+            self.registration.tick(t0)
+            uav_cloud_frame = uav.cloud if uav.state == "connected" else None
+            if uav_cloud_frame is not None and uav_cloud_frame.source_stamp_ns != self._last_uav_stamp_ns:
+                self._last_uav_stamp_ns = uav_cloud_frame.source_stamp_ns
+                tf_uav = self.registration.add_uav(uav_cloud_frame, t0)
+                if tf_uav is not None:
+                    self._world_from_uav_ground = tf_uav
+
+            if self.registration.state == "LOCKED":
+                if self._locked_at_mono is None:
+                    self._locked_at_mono = t0
+                    aln = self.registration.alignment
+                    if aln is not None:
+                        sys.stderr.write(
+                            f"[x30_joint] AIR-GROUND REGISTRATION LOCKED in {t0 - self._lock_started_mono:.2f}s! "
+                            f"residual={aln.residual_m*100:.1f}cm inliers={aln.inlier_ratio:.0%}\n"
+                        )
+                        sys.stderr.flush()
+                cur_tf = self.registration.world_from_ground()
+                if cur_tf is not None:
+                    self._world_from_uav_ground = cur_tf
+            else:
+                self._locked_at_mono = None
+                self._world_from_uav_ground = None
+                self._latest_uav_obs = ()
+                self.fuser.invalidate_uav()
+                self._uav_trail.clear()
+                self._uav_distance_m = 0.0
+
+            # 3. Transform AMOV live cloud & detections into unified world_dog frame
+            uav_pts_world = np.empty((0, 4), dtype=np.float32)
+            uav_raw_count = int(len(uav_cloud_frame.value)) if uav_cloud_frame is not None else 0
+            uav_pose_world = None
+            uav_raw_tracks = []
+
+            if uav_cloud_frame is not None and self._world_from_uav_ground is not None:
+                T_w_ug = self._world_from_uav_ground
+                uav_pts_world = transform_points(T_w_ug, uav_cloud_frame.value)
+                pose_meta = uav_cloud_frame.metadata.get("pose") or {}
+                uav_h = float(pose_meta.get("uav_height_m", 0.0))
+                lvl_from_lidar = pose_meta.get("level_from_lidar")
+                if lvl_from_lidar is not None:
+                    r_ll = np.asarray(lvl_from_lidar, dtype=np.float64)
+                    if r_ll.shape == (3, 3) and np.isfinite(r_ll).all():
+                        T_ug_body = rigid(r_ll, [0.0, 0.0, uav_h])
+                    else:
+                        T_ug_body = rigid(None, [0.0, 0.0, uav_h])
+                else:
+                    T_ug_body = rigid(None, [0.0, 0.0, uav_h])
+                T_w_uav_body = T_w_ug @ T_ug_body
+                uav_body_pos, uav_quat, uav_rpy_deg = matrix_to_xyz_quat(T_w_uav_body)
+                if not self._uav_trail:
+                    self._uav_trail.append([round(v, 3) for v in uav_body_pos])
+                else:
+                    step_u = math.dist(self._uav_trail[-1], uav_body_pos)
+                    if step_u >= 0.04:
+                        if step_u <= 5.0:
+                            self._uav_distance_m += step_u
+                        self._uav_trail.append([round(v, 3) for v in uav_body_pos])
+                uav_pose_world = {
+                    "xyz": [round(v, 4) for v in uav_body_pos],
+                    "quat_xyzw": [round(v, 5) for v in uav_quat],
+                    "rpy_deg": uav_rpy_deg,
+                    "distance_m": round(self._uav_distance_m, 2),
+                }
+                self._latest_uav_obs = uav_observations(uav_cloud_frame, T_w_ug, uav.rgb, uav.camera)
+                for trk in uav_cloud_frame.metadata.get("tracks_3d", ()):
+                    box = trk.get("box", ())
+                    if len(box) >= 7:
+                        wb = transformed_box(tuple(box[:7]), T_w_ug)
+                        uav_raw_tracks.append({
+                            "id": int(trk.get("id", 0)),
+                            "score": round(float(trk.get("score", 0.0)), 3),
+                            "box_world": [round(float(v), 3) for v in wb],
+                        })
+
+            # 4. Build Dog Observations in world_dog frame & run GlobalAirGroundObjectFuser
+            dog_strong_obs = []
+            dog_weak_obs = []
+            for idx, (b7_base, score, stamp_mono) in enumerate(dog_raw_base):
+                if t0 - stamp_mono > 0.65:
+                    continue
+                wb = transformed_box(b7_base, T_world_from_base)
+                obs = Observation(wb, "person", float(score), stamp_mono, "lidar", 0.16, source_id=f"dog{idx}")
+                if score >= self.args.conf:
+                    dog_strong_obs.append(obs)
+                else:
+                    dog_weak_obs.append(obs)
+
+            fused_targets = self.fuser.update(
+                dog_strong_obs, self._latest_uav_obs, t0, weak_vehicle=dog_weak_obs
+            )
+
+            # Serialize fused targets & dog-only tracks
+            targets_out = []
+            for tgt in fused_targets:
+                targets_out.append({
+                    "id": int(tgt.identity),
+                    "category": tgt.category,
+                    "role": tgt.role,  # CO_OBSERVED / VEHICLE_ONLY / UAV_BLIND_SPOT
+                    "badge": format_target_badge(tgt),
+                    "confidence": round(float(tgt.confidence), 3),
+                    "box_world": [round(float(v), 4) for v in tgt.box],
+                    "velocity_xy": [round(float(v), 3) for v in tgt.velocity_xy],
+                    "speed_mps": round(float(tgt.speed_mps), 3),
+                    "distance_m": round(float(tgt.distance_m), 2),
+                    "predicted": bool(tgt.predicted),
+                })
+
+            dog_xyz_w, dog_quat_w, dog_rpy_deg = matrix_to_xyz_quat(T_world_from_base)
+            if dog_scan is not None:
+                if not self._dog_trail:
+                    self._dog_trail.append([round(v, 3) for v in dog_xyz_w])
+                else:
+                    step_d = math.dist(self._dog_trail[-1], dog_xyz_w)
+                    if step_d >= 0.04:
+                        if step_d <= 5.0:
+                            self._dog_distance_m += step_d
+                        self._dog_trail.append([round(v, 3) for v in dog_xyz_w])
+            aln = self.registration.alignment
+            aln_info = None
+            if aln is not None:
+                aln_info = {
+                    "mode": aln.mode,
+                    "residual_cm": round(float(aln.residual_m * 100.0), 2) if math.isfinite(aln.residual_m) else 0.0,
+                    "inlier_ratio": round(float(aln.inlier_ratio), 3),
+                }
+
+            uav_lidar_st = dict((uav.statuses or {}).get("lidar", {}))
+            dog_wire = self._downsample_cloud(dog_pts_world, self.args.dog_max_points, self.args.max_range_m)
+            uav_wire = self._downsample_cloud(uav_pts_world, self.args.uav_max_points, self.args.max_range_m)
+
+            meta = {
+                "mode": "joint_air_ground",
+                "frame_id": "map",
+                "dog_model": self.dog_model_label,
+                "dog_infer_ms": round(float(dog_infer_ms), 1),
+                "dog_raw_points": dog_raw_count,
+                "dog_wire_points": int(len(dog_wire)),
+                "dog_floor_z_m": round(float(floor_z), 3),
+                "dog_floor_state": floor_state,
+                "dog_pose_world": {
+                    "xyz": [round(v, 4) for v in dog_xyz_w],
+                    "quat_xyzw": [round(v, 5) for v in dog_quat_w],
+                    "rpy_deg": dog_rpy_deg,
+                    "distance_m": round(self._dog_distance_m, 2),
+                },
+                "dog_trail": list(self._dog_trail)[-120:],
+                "dog_reference_ready": bool(self.reference.ready),
+                "dog_reference_frames": int(self.reference.frames if self.reference.ready else len(self.reference.pending)),
+                "uav_state": uav.state,
+                "uav_message": uav.message,
+                "uav_rtt_ms": round(float(uav.rtt_ms), 2) if uav.rtt_ms is not None else None,
+                "uav_raw_points": uav_raw_count,
+                "uav_wire_points": int(len(uav_wire)),
+                "uav_submap_frames": len(self.registration.submap.frames),
+                "uav_pose_world": uav_pose_world,
+                "uav_trail": list(self._uav_trail)[-80:],
+                "uav_infer_ms": uav_lidar_st.get("inference_ms"),
+                "uav_raw_tracks": uav_raw_tracks,
+                "registration_state": self.registration.state,
+                "search_attempts": int(self.registration.search_attempts),
+                "alignment": aln_info,
+                "fused_targets": targets_out,
+                "dog_tracked_count": len(dog_tracked),
+                "send_dog_mono_ns": time.monotonic_ns(),
+            }
+
+            if self.recorder is not None and (targets_out or self.registration.state == "LOCKED"):
+                self.recorder.write({
+                    "stamp_ns": time.time_ns(),
+                    "registration_state": self.registration.state,
+                    "alignment": aln_info,
+                    "dog_pose_world": meta["dog_pose_world"],
+                    "uav_pose_world": uav_pose_world,
+                    "fused_targets": targets_out,
+                })
+
+            with self.stream_cond:
+                self.latest_joint_packet = (dog_wire, uav_wire, meta)
+                self.stream_cond.notify_all()
+
+            if t0 - last_log >= 3.0:
+                last_log = t0
+                aln_str = f"res={aln_info['residual_cm']}cm inliers={aln_info['inlier_ratio']*100:.0f}%" if aln_info else "pending"
+                sys.stderr.write(
+                    f"[x30_joint] reg={self.registration.state}({aln_str}) "
+                    f"dog={len(dog_wire)}/{dog_raw_count}pts uav={uav.state}:{len(uav_wire)}/{uav_raw_count}pts "
+                    f"(submap={len(self.registration.submap.frames)}, rtt={meta['uav_rtt_ms']}ms) "
+                    f"fused_targets={len(targets_out)}\n"
+                )
+                sys.stderr.flush()
+
+            elapsed = time.monotonic() - t0
+            if elapsed < period_s:
+                time.sleep(period_s - elapsed)
+
+    def stream_loop(self):
+        self._write_packet(
+            pack_status({
+                "type": "connected",
+                "mode": "joint_air_ground",
+                "version": 3,
+                "master_host": "x30-perception (192.168.1.106)",
+                "uav_host": self.args.uav_host,
+                "dog_model": self.dog_model_label,
+                "session_dir": str(self.recorder.session_dir) if self.recorder else "",
+                "pid": os.getpid(),
+            })
+        )
+        max_credits = max(1, int(self.args.credits))
+        while self.running and not rospy.is_shutdown():
+            with self.stream_cond:
+                while self.running and (
+                    self.latest_joint_packet is None
+                    or (self.sent_seq - self.last_acked_seq) >= max_credits
+                ):
+                    self.stream_cond.wait(timeout=0.2)
+                    if rospy.is_shutdown():
+                        return
+                if not self.running:
+                    return
+                dog_wire, uav_wire, meta = self.latest_joint_packet
+                self.latest_joint_packet = None
+                self.sent_seq += 1
+                seq = self.sent_seq
+
+            meta = dict(meta, seq=seq)
+            try:
+                self._write_packet(pack_joint_frame(dog_wire, uav_wire, meta))
+            except BrokenPipeError:
+                break
+            except Exception as exc:
+                sys.stderr.write(f"[x30_joint] stream pack error: {exc}\n")
+                sys.stderr.flush()
+
+    def control_loop(self):
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except Exception:
+                continue
+            cmd = obj.get("cmd")
+            if cmd == "ack":
+                ack_seq = int(obj.get("seq", 0))
+                with self.stream_cond:
+                    if ack_seq > self.last_acked_seq:
+                        self.last_acked_seq = ack_seq
+                        self.stream_cond.notify_all()
+            elif cmd == "realign":
+                self.registration.reseed()
+            elif cmd == "coarse":
+                x = float(obj.get("x", 1.0))
+                y = float(obj.get("y", 0.0))
+                yaw = float(obj.get("yaw_deg", 0.0))
+                force = bool(obj.get("force", False))
+                self.registration.reseed(yaw_transform(x=x, y=y, yaw_deg=yaw), force=force)
+            elif cmd == "quit":
+                self.shutdown("Client requested quit")
+                return
+        self.shutdown("Client stdin EOF")
+
+    def shutdown(self, reason: str):
+        self.running = False
+        with self.infer_cond:
+            self.infer_cond.notify_all()
+        with self.stream_cond:
+            self.stream_cond.notify_all()
+        if self.uav_client is not None:
+            try:
+                self.uav_client.close(timeout=4.0)
+            except Exception:
+                pass
+        try:
+            self.registration.close()
+        except Exception:
+            pass
+        if self.recorder is not None:
+            self.recorder.close()
+        rospy.signal_shutdown(reason)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="X30 Onboard Air-Ground Joint Perception Master")
+    parser.add_argument("--topic", default="/lidar_points")
+    parser.add_argument("--model", choices=("pointpillars", "centerpoint"), default="pointpillars")
+    parser.add_argument("--grid", choices=("256", "320"), default="320")
+    parser.add_argument("--fp32", action="store_true")
+    parser.add_argument("--threads", type=int, default=3)
+    parser.add_argument("--pin-cpus", default="1,2,3")
+    parser.add_argument("--detect-hz", type=float, default=6.0)
+    parser.add_argument("--conf", type=float, default=0.30)
+    parser.add_argument("--min-box-points", type=int, default=12)
+    parser.add_argument("--min-hits", type=int, default=2)
+
+    parser.add_argument("--uav-host", default="192.168.1.50")
+    parser.add_argument("--uav-port", type=int, default=22)
+    parser.add_argument("--uav-user", default="amov")
+    parser.add_argument("--uav-key", default="/home/ysc/.ssh/p450_x30_perception_ed25519")
+    parser.add_argument("--known-hosts", default="/home/ysc/.ssh/known_hosts")
+    parser.add_argument("--uav-lidar-model", choices=("centerpoint", "pointpillars"), default="centerpoint")
+    parser.add_argument("--uav-conf", type=float, default=0.28)
+    parser.add_argument("--uav-stationary", action="store_true")
+
+    parser.add_argument("--dog-max-points", type=int, default=32000)
+    parser.add_argument("--uav-max-points", type=int, default=22000)
+    parser.add_argument("--max-range-m", type=float, default=26.0)
+    parser.add_argument("--stream-hz", type=float, default=10.0)
+    parser.add_argument("--credits", type=int, default=2)
+    parser.add_argument("--model-dir", default=str(SCRIPT_DIR / "models"))
+    parser.add_argument("--record-dir", default="/home/ysc/dog_with_amov_data")
+    parser.add_argument("--no-record", action="store_true")
+    parser.add_argument("--standalone", action="store_true")
+    args = parser.parse_args()
+
+    if args.standalone:
+        binary_stdout = None
+    else:
+        binary_stdout = os.fdopen(os.dup(sys.stdout.fileno()), "wb", buffering=65536)
+        os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+
+    rospy.init_node("x30_joint_perception_master", anonymous=True, disable_signals=True)
+    master = X30JointPerceptionMaster(binary_stdout, args)
+
+    t_infer = threading.Thread(target=master.dog_inference_loop, daemon=True, name="DogInfer")
+    t_coord = threading.Thread(target=master.joint_coordinator_loop, daemon=True, name="JointCoord")
+    t_infer.start()
+    t_coord.start()
+
+    try:
+        if args.standalone:
+            rospy.spin()
+        else:
+            t_ctrl = threading.Thread(target=master.control_loop, daemon=True, name="JointCtrl")
+            t_ctrl.start()
+            master.stream_loop()
+    finally:
+        master.shutdown("Process exiting")
+        if binary_stdout is not None:
+            try:
+                binary_stdout.close()
+            except Exception:
+                pass
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,250 @@
+Panels:
+- Class: rviz_common/Displays
+  Name: Displays
+  collapsed: false
+- Class: rviz_common/Views
+  Name: Views
+  collapsed: true
+Visualization Manager:
+  Class: ''
+  Displays:
+  - Class: rviz_default_plugins/Grid
+    Cell Size: 1
+    Color: 80; 94; 116
+    Enabled: true
+    Name: 地面参考网格 (1m)
+    Plane: XY
+    Plane Cell Count: 60
+    Reference Frame: <Fixed Frame>
+    Value: true
+  - Alpha: 0.88
+    Autocompute Intensity Bounds: true
+    Autocompute Value Bounds:
+      Max Value: 2.5
+      Min Value: -0.1
+      Value: false
+    Axis: Z
+    Channel Name: intensity
+    Class: rviz_default_plugins/PointCloud2
+    Color: 46; 210; 255
+    Color Transformer: FlatColor
+    Decay Time: 0
+    Enabled: true
+    Invert Rainbow: false
+    Max Color: 255; 255; 255
+    Min Color: 0; 0; 0
+    Name: 绝影 X30 实时点云 (青蓝色)
+    Position Transformer: XYZ
+    Selectable: true
+    Size (Pixels): 2
+    Size (m): 0.025
+    Style: Points
+    Topic:
+      Depth: 2
+      Durability Policy: Volatile
+      History Policy: Keep Last
+      Reliability Policy: Reliable
+      Value: /x30/lidar_points
+    Use Fixed Frame: true
+    Use rainbow: true
+    Value: true
+  - Alpha: 1.0
+    Autocompute Intensity Bounds: true
+    Autocompute Value Bounds:
+      Max Value: 2.5
+      Min Value: -0.1
+      Value: false
+    Axis: Z
+    Channel Name: intensity
+    Class: rviz_default_plugins/PointCloud2
+    Color: 255; 150; 36
+    Color Transformer: FlatColor
+    Decay Time: 0
+    Enabled: true
+    Invert Rainbow: false
+    Max Color: 255; 255; 255
+    Min Color: 0; 0; 0
+    Name: AMOV 无人机配准点云 (橙金色)
+    Position Transformer: XYZ
+    Selectable: true
+    Size (Pixels): 3
+    Size (m): 0.032
+    Style: Points
+    Topic:
+      Depth: 2
+      Durability Policy: Volatile
+      History Policy: Keep Last
+      Reliability Policy: Reliable
+      Value: /amov/lidar_points
+    Use Fixed Frame: true
+    Use rainbow: true
+    Value: true
+  - Axes Length: 0.65
+    Axes Radius: 0.045
+    Class: rviz_default_plugins/Pose
+    Enabled: true
+    Name: 绝影 X30 实时位姿坐标轴 (/x30/pose)
+    Shape: Axes
+    Topic:
+      Depth: 2
+      Durability Policy: Volatile
+      History Policy: Keep Last
+      Reliability Policy: Reliable
+      Value: /x30/pose
+    Value: true
+  - Axes Length: 0.65
+    Axes Radius: 0.045
+    Class: rviz_default_plugins/Pose
+    Enabled: true
+    Name: AMOV 无人机实时位姿坐标轴 (/amov/pose)
+    Shape: Axes
+    Topic:
+      Depth: 2
+      Durability Policy: Volatile
+      History Policy: Keep Last
+      Reliability Policy: Reliable
+      Value: /amov/pose
+    Value: true
+  - Alpha: 0.95
+    Buffer Length: 1
+    Class: rviz_default_plugins/Path
+    Color: 20; 225; 255
+    Enabled: true
+    Head Diameter: 0.14
+    Head Length: 0.14
+    Length: 0.3
+    Line Style: Billboards
+    Line Width: 0.06
+    Name: 绝影 X30 运动轨迹 (/x30/trajectory)
+    Offset:
+      X: 0
+      Y: 0
+      Z: 0.02
+    Pose Color: 255; 85; 255
+    Pose Style: None
+    Radius: 0.03
+    Shaft Diameter: 0.05
+    Shaft Length: 0.1
+    Topic:
+      Depth: 2
+      Durability Policy: Volatile
+      History Policy: Keep Last
+      Reliability Policy: Reliable
+      Value: /x30/trajectory
+    Value: true
+  - Alpha: 0.96
+    Buffer Length: 1
+    Class: rviz_default_plugins/Path
+    Color: 255; 160; 28
+    Enabled: true
+    Head Diameter: 0.14
+    Head Length: 0.14
+    Length: 0.3
+    Line Style: Billboards
+    Line Width: 0.06
+    Name: AMOV 无人机飞行轨迹 (/amov/trajectory)
+    Offset:
+      X: 0
+      Y: 0
+      Z: 0
+    Pose Color: 255; 85; 255
+    Pose Style: None
+    Radius: 0.03
+    Shaft Diameter: 0.05
+    Shaft Length: 0.1
+    Topic:
+      Depth: 2
+      Durability Policy: Volatile
+      History Policy: Keep Last
+      Reliability Policy: Reliable
+      Value: /amov/trajectory
+    Value: true
+  - Class: rviz_default_plugins/MarkerArray
+    Enabled: true
+    Name: 机器狗与无人机 3D 机体姿态及状态栏
+    Topic:
+      Depth: 4
+      Durability Policy: Volatile
+      History Policy: Keep Last
+      Reliability Policy: Reliable
+      Value: /air_ground/platform_markers
+    Value: true
+  - Class: rviz_default_plugins/MarkerArray
+    Enabled: true
+    Name: 空地双端轨迹路标与离地高度幕布
+    Topic:
+      Depth: 4
+      Durability Policy: Volatile
+      History Policy: Keep Last
+      Reliability Policy: Reliable
+      Value: /air_ground/trajectory_markers
+    Value: true
+  - Class: rviz_default_plugins/MarkerArray
+    Enabled: true
+    Name: 空地联合 3D 行人融合框
+    Topic:
+      Depth: 4
+      Durability Policy: Volatile
+      History Policy: Keep Last
+      Reliability Policy: Reliable
+      Value: /air_ground/fused_target_markers
+    Value: true
+  - Class: rviz_default_plugins/TF
+    Enabled: true
+    Frame Timeout: 15
+    Frames:
+      All Enabled: false
+      amov_base_link:
+        Value: true
+      base_link:
+        Value: true
+      lidar_link:
+        Value: false
+      map:
+        Value: true
+    Marker Scale: 0.75
+    Name: TF 坐标树 (map / X30 / AMOV)
+    Show Arrows: true
+    Show Axes: true
+    Show Names: true
+    Update Interval: 0
+    Value: true
+  Enabled: true
+  Global Options:
+    Background Color: 16; 21; 30
+    Fixed Frame: map
+    Frame Rate: 30
+  Name: root
+  Tools:
+  - Class: rviz_default_plugins/Interact
+  - Class: rviz_default_plugins/MoveCamera
+  - Class: rviz_default_plugins/Select
+  - Class: rviz_default_plugins/FocusCamera
+  - Class: rviz_default_plugins/Measure
+  Value: true
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Distance: 12.5
+      Enable Stereo Rendering:
+        Value: false
+      Focal Point:
+        X: 0.0
+        Y: 2.2
+        Z: 0.45
+      Focal Shape Fixed Size: true
+      Focal Shape Size: 0.05
+      Invert Z Axis: false
+      Name: Current View
+      Near Clip Distance: 0.01
+      Pitch: 0.64
+      Target Frame: <Fixed Frame>
+      Value: Orbit (rviz_default_plugins)
+      Yaw: 3.70
+Window Geometry:
+  Displays:
+    collapsed: false
+  Height: 1000
+  Width: 1760
+  X: 80
+  Y: 50
