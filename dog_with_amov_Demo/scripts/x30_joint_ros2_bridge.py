@@ -47,6 +47,7 @@ from std_msgs.msg import ColorRGBA, Header, String
 from tf2_msgs.msg import TFMessage
 from visualization_msgs.msg import Marker, MarkerArray
 
+from dog_perception.urdf_publisher import X30UrdfPublisher
 from dog_perception.wire_stream import (
     CH_JOINT,
     CH_STATUS,
@@ -218,6 +219,9 @@ class X30JointRos2Bridge(Node):
         self._mirror_dir = PROJECT_ROOT / "data/joint_sessions" / f"mirror_{ts}"
         self._mirror_dir.mkdir(parents=True, exist_ok=True)
         self._mirror_fp = (self._mirror_dir / "joint_targets_mirror.jsonl").open("w", encoding="utf-8", buffering=1)
+
+        # Real JueYing X30 URDF + robot_state_publisher + 20Hz live/standing JointState manager
+        self.urdf_pub = X30UrdfPublisher(self, PROJECT_ROOT)
 
         self._publish_static_tf()
         self.create_timer(2.0, self._publish_static_tf)
@@ -491,6 +495,7 @@ class X30JointRos2Bridge(Node):
 
         json_str = json.dumps(meta, separators=(",", ":"), ensure_ascii=False)
         self.state_pub.publish(String(data=json_str))
+        self.urdf_pub.update_live_joints(meta.get("dog_joint_states"), stamp=stamp)
         if meta.get("fused_targets") or meta.get("seq", 0) % 10 == 1:
             try:
                 self._mirror_fp.write(json_str + "\n")
@@ -531,78 +536,40 @@ class X30JointRos2Bridge(Node):
         life = Duration(sec=1, nanosec=0)
 
         # =====================================================================
-        # 1. Articulated 3D JueYing X30 Robot Dog Pose & Attitude Visualization
+        # 1. Non-Occluding X30 Heading & Telemetry Overlay (Real 3D Dog rendered by URDF RobotModel!)
         # =====================================================================
         d_pos = np.asarray(d_xyz, dtype=np.float32)
         d_rot = quat_to_rot(d_quat)
         d_rpy = (meta.get("dog_pose_world") or {}).get("rpy_deg") or quat_to_rpy_deg(d_quat)
 
-        # 1a. X30 main torso chassis
-        dog_torso = Marker()
-        dog_torso.header = Header(stamp=stamp, frame_id="map")
-        dog_torso.ns = "x30_dog_model"
-        dog_torso.id = 1
-        dog_torso.type = Marker.CUBE
-        dog_torso.action = Marker.ADD
-        dog_torso.pose.position.x, dog_torso.pose.position.y, dog_torso.pose.position.z = float(d_pos[0]), float(d_pos[1]), float(d_pos[2])
-        dog_torso.pose.orientation.x, dog_torso.pose.orientation.y, dog_torso.pose.orientation.z, dog_torso.pose.orientation.w = d_quat
-        dog_torso.scale.x, dog_torso.scale.y, dog_torso.scale.z = 0.72, 0.34, 0.20
-        dog_torso.color = ColorRGBA(r=0.10, g=0.78, b=1.0, a=0.88)
-        dog_torso.lifetime = life
-        arr.markers.append(dog_torso)
+        # Ensure any legacy procedural box markers (ids 1..3) are deleted so URDF is 100% unobstructed
+        for old_id in (1, 2, 3):
+            dm = Marker()
+            dm.header = Header(stamp=stamp, frame_id="map")
+            dm.ns = "x30_dog_model"
+            dm.id = old_id
+            dm.action = Marker.DELETE
+            arr.markers.append(dm)
 
-        # 1b. X30 forward head/snout module (unmistakable nose direction!)
-        head_pos = d_pos + d_rot @ np.array([0.38, 0.0, 0.07], dtype=np.float32)
-        dog_head = Marker()
-        dog_head.header = Header(stamp=stamp, frame_id="map")
-        dog_head.ns = "x30_dog_model"
-        dog_head.id = 2
-        dog_head.type = Marker.CUBE
-        dog_head.action = Marker.ADD
-        dog_head.pose.position.x, dog_head.pose.position.y, dog_head.pose.position.z = float(head_pos[0]), float(head_pos[1]), float(head_pos[2])
-        dog_head.pose.orientation.x, dog_head.pose.orientation.y, dog_head.pose.orientation.z, dog_head.pose.orientation.w = d_quat
-        dog_head.scale.x, dog_head.scale.y, dog_head.scale.z = 0.20, 0.22, 0.15
-        dog_head.color = ColorRGBA(r=0.18, g=0.98, b=0.72, a=0.95)
-        dog_head.lifetime = life
-        arr.markers.append(dog_head)
-
-        # 1c. X30 4 legs + wireframe outline
-        dog_legs = Marker()
-        dog_legs.header = Header(stamp=stamp, frame_id="map")
-        dog_legs.ns = "x30_dog_model"
-        dog_legs.id = 3
-        dog_legs.type = Marker.LINE_LIST
-        dog_legs.action = Marker.ADD
-        dog_legs.pose.orientation.w = 1.0
-        dog_legs.scale.x = 0.045
-        dog_legs.color = ColorRGBA(r=0.22, g=0.88, b=1.0, a=0.95)
-        dog_legs.lifetime = life
-        leg_z_drop = max(0.12, float(d_pos[2]))
-        for lx, ly in ((0.27, 0.15), (0.27, -0.15), (-0.27, 0.15), (-0.27, -0.15)):
-            hip = d_pos + d_rot @ np.array([lx, ly, -0.06], dtype=np.float32)
-            foot = np.array([hip[0], hip[1], max(0.0, float(d_pos[2]) - leg_z_drop)], dtype=np.float32)
-            dog_legs.points.append(Point(x=float(hip[0]), y=float(hip[1]), z=float(hip[2])))
-            dog_legs.points.append(Point(x=float(foot[0]), y=float(foot[1]), z=float(foot[2])))
-        arr.markers.append(dog_legs)
-
-        # 1d. Bold X30 Heading Arrow (1.15m forward)
+        # 1a. Ahead-of-Nose Forward Heading Arrow (+0.52m -> +1.30m in front of X30 snout, zero mesh clipping!)
         dog_arrow = Marker()
         dog_arrow.header = Header(stamp=stamp, frame_id="map")
         dog_arrow.ns = "x30_dog_model"
         dog_arrow.id = 4
         dog_arrow.type = Marker.ARROW
         dog_arrow.action = Marker.ADD
-        arrow_tip = d_pos + d_rot @ np.array([1.15, 0.0, 0.0], dtype=np.float32)
-        dog_arrow.points.append(Point(x=float(d_pos[0]), y=float(d_pos[1]), z=float(d_pos[2]) + 0.12))
-        dog_arrow.points.append(Point(x=float(arrow_tip[0]), y=float(arrow_tip[1]), z=float(arrow_tip[2]) + 0.12))
-        dog_arrow.scale.x = 0.065  # shaft diameter
-        dog_arrow.scale.y = 0.14   # head diameter
-        dog_arrow.scale.z = 0.20   # head length
-        dog_arrow.color = ColorRGBA(r=0.10, g=1.0, b=0.78, a=1.0)
+        arrow_start = d_pos + d_rot @ np.array([0.52, 0.0, 0.02], dtype=np.float32)
+        arrow_tip = d_pos + d_rot @ np.array([1.30, 0.0, 0.02], dtype=np.float32)
+        dog_arrow.points.append(Point(x=float(arrow_start[0]), y=float(arrow_start[1]), z=float(arrow_start[2])))
+        dog_arrow.points.append(Point(x=float(arrow_tip[0]), y=float(arrow_tip[1]), z=float(arrow_tip[2])))
+        dog_arrow.scale.x = 0.055  # shaft diameter
+        dog_arrow.scale.y = 0.135  # head diameter
+        dog_arrow.scale.z = 0.19   # head length
+        dog_arrow.color = ColorRGBA(r=0.05, g=0.98, b=0.74, a=0.98)
         dog_arrow.lifetime = life
         arr.markers.append(dog_arrow)
 
-        # 1e. X30 Ground Footprint Ring + 3D Attitude Axes Triad
+        # 1b. X30 Ground Footprint Ring
         dog_ring = Marker()
         dog_ring.header = Header(stamp=stamp, frame_id="map")
         dog_ring.ns = "x30_dog_model"
@@ -610,14 +577,12 @@ class X30JointRos2Bridge(Node):
         dog_ring.type = Marker.LINE_STRIP
         dog_ring.action = Marker.ADD
         dog_ring.pose.orientation.w = 1.0
-        dog_ring.scale.x = 0.03
-        dog_ring.color = ColorRGBA(r=0.18, g=0.85, b=1.0, a=0.90)
+        dog_ring.scale.x = 0.026
+        dog_ring.color = ColorRGBA(r=0.18, g=0.85, b=1.0, a=0.82)
         dog_ring.lifetime = life
         for cpt in UNIT_CIRCLE_24 * 0.58:
             dog_ring.points.append(Point(x=float(d_pos[0] + cpt[0]), y=float(d_pos[1] + cpt[1]), z=0.015))
         arr.markers.append(dog_ring)
-
-        self._append_axes_triad(arr, stamp, "x30_attitude_axes", 6, d_pos + np.array([0.0, 0.0, 0.16], dtype=np.float32), d_rot, 0.55, 0.035, life)
 
         dog_txt = Marker()
         dog_txt.header = Header(stamp=stamp, frame_id="map")
@@ -627,9 +592,9 @@ class X30JointRos2Bridge(Node):
         dog_txt.action = Marker.ADD
         dog_txt.pose.position.x = float(d_pos[0])
         dog_txt.pose.position.y = float(d_pos[1])
-        dog_txt.pose.position.z = float(d_pos[2]) + 0.58
+        dog_txt.pose.position.z = float(d_pos[2]) + 0.52
         dog_txt.pose.orientation.w = 1.0
-        dog_txt.scale.z = 0.19
+        dog_txt.scale.z = 0.18
         dog_txt.color = ColorRGBA(r=0.40, g=0.95, b=1.0, a=1.0)
         dog_txt.text = (
             f"绝影 X30 主控 | Pos({d_pos[0]:+.2f}, {d_pos[1]:+.2f}, {d_pos[2]:+.2f}m)\n"
@@ -1010,6 +975,7 @@ class X30JointRos2Bridge(Node):
     def close(self):
         self._stop_event.set()
         self._terminate_proc(self._ssh_proc)
+        self.urdf_pub.close()
         try:
             self._mirror_fp.close()
         except Exception:

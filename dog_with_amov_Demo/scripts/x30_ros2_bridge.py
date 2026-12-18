@@ -41,6 +41,7 @@ from std_msgs.msg import Header, String
 from tf2_msgs.msg import TFMessage
 from visualization_msgs.msg import Marker, MarkerArray
 
+from dog_perception.urdf_publisher import X30UrdfPublisher
 from dog_perception.wire_stream import (
     CH_CLOUD,
     CH_STATUS,
@@ -132,6 +133,9 @@ class X30Ros2Bridge(Node):
         self._mirror_dir = PROJECT_ROOT / "data/sessions" / f"mirror_{ts}"
         self._mirror_dir.mkdir(parents=True, exist_ok=True)
         self._mirror_fp = (self._mirror_dir / "pedestrians_mirror.jsonl").open("w", encoding="utf-8", buffering=1)
+
+        # Real JueYing X30 URDF + robot_state_publisher + 20Hz live/standing JointState manager
+        self.urdf_pub = X30UrdfPublisher(self, PROJECT_ROOT)
 
         self._publish_static_tf()
         self.create_timer(2.0, self._publish_static_tf)
@@ -322,6 +326,7 @@ class X30Ros2Bridge(Node):
         self._last_people_cnt = len(dets)
         self._last_floor_z = float(meta.get("floor_z_m", 0.0))
 
+        self.urdf_pub.update_live_joints(meta.get("dog_joint_states"), stamp=stamp)
         self.dog_marker_pub.publish(self._make_dog_markers(stamp, meta))
         self.ped_marker_pub.publish(self._make_pedestrian_markers(stamp, dets))
 
@@ -347,27 +352,19 @@ class X30Ros2Bridge(Node):
         self._window_frames += 1
 
     def _make_dog_markers(self, stamp, meta: dict) -> MarkerArray:
+        """Non-occluding heading arrow ahead of the real X30 URDF nose + status HUD."""
         arr = MarkerArray()
 
-        body = Marker()
-        body.header.stamp = stamp
-        body.header.frame_id = "base_link"
-        body.ns = "x30_ego"
-        body.id = 1
-        body.type = Marker.CUBE
-        body.action = Marker.ADD
-        body.pose.position.z = -0.05
-        body.pose.orientation.w = 1.0
-        body.scale.x = 0.85
-        body.scale.y = 0.42
-        body.scale.z = 0.28
-        body.color.r = 0.18
-        body.color.g = 0.65
-        body.color.b = 1.0
-        body.color.a = 0.55
-        body.lifetime = Duration(sec=1, nanosec=0)
-        arr.markers.append(body)
+        # Clear any legacy procedural cube body id=1
+        del_cube = Marker()
+        del_cube.header.stamp = stamp
+        del_cube.header.frame_id = "base_link"
+        del_cube.ns = "x30_ego"
+        del_cube.id = 1
+        del_cube.action = Marker.DELETE
+        arr.markers.append(del_cube)
 
+        # Forward heading arrow starting in front of the X30 URDF snout (+0.52m -> +1.28m)
         arrow = Marker()
         arrow.header.stamp = stamp
         arrow.header.frame_id = "base_link"
@@ -376,13 +373,15 @@ class X30Ros2Bridge(Node):
         arrow.type = Marker.ARROW
         arrow.action = Marker.ADD
         arrow.pose.orientation.w = 1.0
-        arrow.scale.x = 0.75
-        arrow.scale.y = 0.08
-        arrow.scale.z = 0.08
-        arrow.color.r = 0.20
-        arrow.color.g = 0.90
-        arrow.color.b = 0.60
-        arrow.color.a = 0.90
+        arrow.points.append(Point(x=0.52, y=0.0, z=0.02))
+        arrow.points.append(Point(x=1.28, y=0.0, z=0.02))
+        arrow.scale.x = 0.055
+        arrow.scale.y = 0.13
+        arrow.scale.z = 0.18
+        arrow.color.r = 0.05
+        arrow.color.g = 0.96
+        arrow.color.b = 0.72
+        arrow.color.a = 0.95
         arrow.lifetime = Duration(sec=1, nanosec=0)
         arr.markers.append(arrow)
 
@@ -393,7 +392,7 @@ class X30Ros2Bridge(Node):
         label.id = 3
         label.type = Marker.TEXT_VIEW_FACING
         label.action = Marker.ADD
-        label.pose.position.z = 0.38
+        label.pose.position.z = 0.45
         label.pose.orientation.w = 1.0
         label.scale.z = 0.18
         label.color.r = 0.85
@@ -401,7 +400,7 @@ class X30Ros2Bridge(Node):
         label.color.b = 1.0
         label.color.a = 0.95
         n_ped = len(meta.get("detections") or [])
-        label.text = f"X30 [Onboard {meta.get('model','PP')} {meta.get('onboard_infer_ms',0):.0f}ms | People: {n_ped}]"
+        label.text = f"绝影 X30 [Onboard {meta.get('model','PP')} {meta.get('onboard_infer_ms',0):.0f}ms | People: {n_ped}]"
         label.lifetime = Duration(sec=1, nanosec=0)
         arr.markers.append(label)
         return arr
@@ -523,6 +522,7 @@ class X30Ros2Bridge(Node):
     def close(self):
         self._stop_event.set()
         self._terminate_proc(self._ssh_proc)
+        self.urdf_pub.close()
         try:
             self._mirror_fp.close()
         except Exception:

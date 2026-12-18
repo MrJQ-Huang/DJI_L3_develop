@@ -2,6 +2,44 @@
 
 本目录实现了以**云深处绝影 X30 机载感知主机（`192.168.1.106`）作为联合感知主电脑**、**AMOV P450 无人机（Jetson Orin NX）无线接入机器狗 5G 热点**的实时三维点云配准、双端位姿/运动轨迹可视化与三维行人目标级融合系统。
 
+## Windows 网页控制台
+
+Windows 10/11 地面站只需 Python 3.8+、NumPy、LZ4 和支持 WebGL 2 的 Edge / Chrome。实机连接还要启用 Windows 可选功能中的 OpenSSH 客户端。Three.js r164、OrbitControls、STLLoader 和 8 个 STL 已随仓库打包。网页只向本地服务取资源，无需安装 ROS。
+
+### 首次联网准备
+
+在 PowerShell 中执行以下命令。已有仓库可在该仓库中执行 `git switch dog_with_amov` 和 `git pull --ff-only origin dog_with_amov`，然后进入 `dog_with_amov_Demo`。
+
+```powershell
+git clone --branch dog_with_amov --single-branch https://github.com/MrJQ-Huang/DJI_L3_develop.git
+cd DJI_L3_develop\dog_with_amov_Demo
+python -m pip install -r requirements-win.txt
+.\start_web_console.bat
+```
+
+也可以双击 `start_web_console.bat`。脚本检查 Python 和依赖，仅在缺包时运行 pip，随后启动服务并打开 [本地控制台](http://127.0.0.1:8080)。外场断网前请先装好依赖。若需转移到同架构、同 Python 版本的离线 Windows，在联网 Windows 执行 `python -m pip download -r requirements-win.txt -d wheels`，拷贝后运行 `python -m pip install --no-index --find-links wheels -r requirements-win.txt`。
+
+### 连接和使用
+
+1. 有线连接 X30 内网，使用同网段未占用的 IPv4 地址，或连接热点 `X30021369_5G`。确认本机到 `192.168.1.106` 走正确的网卡，P450 也需接入狗端网络。可用 `Test-NetConnection 192.168.1.106 -Port 22` 检查。
+2. 默认 `--mode auto` 在 TCP 22 不可达时进入仿真。仿真设备遥测、行人、飞行和录制计数均为模拟数据，不写狗端 SSD。仅体验界面时用 `python -m web_console.server --mode demo`，避免自动连接。实机开机后点击“连接实机”。SSH 可达但认证失败时界面会提示错误。
+3. 实机首次使用前请在可信网络核对主机身份，可先用 `ssh ysc@192.168.1.106` 确认指纹。控制台使用 OpenSSH 的 accept-new 策略，自动信任新主机，拒绝已知密钥变更。点击“配置免密 SSH”，输入 IP、用户和密码，或执行 `python scripts/setup_x30_ssh.py`。程序使用 `ssh-keygen` 创建专用无口令密钥 `~/.ssh/id_ed25519_x30`，保留已有密钥，向远端追加公钥并做免密校验。密码通过本机 WebSocket 和一次性 SSH_ASKPASS 子进程环境传递。Windows 配对需要允许 PowerShell Add-Type，已有免密配置可跳过配对。请保护好本机私钥。
+4. 每次实机连接会先在 `/home/ysc/dog_with_amov_bridge/` 校验并替换 `x30_joint_perception.py`、`x30_onboard_perception.py`、`wire_stream.py`，然后拉起联合感知进程。“同步狗端脚本”在仿真模式下只同步，在实机模式下会重连并重置运行时配置。该操作针对已部署的 X30，需预装 ROS Noetic、OpenVINO、SciPy、模型、onboard_detector.py、x30_cloud_sender.py、air_ground_core 和到 P450 的 SSH 密钥。仓库不包含 ONNX 权重。不要同时启动多个实机主控或运行会终止远端主控的 RViz 启动脚本。
+5. 右栏向下滚动可操作双端模型。网页启动的实机会默认开启识别、关闭录制，录制文件保存在狗端 `/home/ysc/dog_with_amov_data/joint_sessions/`。模型加载可能占用数秒，请监测温度和定位状态。快锁采用当前配准模块的同向、前方 1 m 假设，摆位不符时使用自动配准。暂停识别仍保留点云。仅模型与框档停止 X30 向地面站发送点云，机载配准仍需要 P450 点云。AGW1 的 2 mm 量化仅作用于网页下行，地图坐标超过约 ±65.5 m 时显示点会裁剪。
+6. 浏览器关闭后后台继续运行。切换仿真可断开实机，终端 Ctrl+C 停止服务。默认仅回环访问。显式使用 `--host 0.0.0.0` 时远程浏览器仅允许观察，HTTP 无加密或登录验证，请仅在受信任局域网使用。本机管理请打开 127.0.0.1 地址。
+
+### Linux 启动与开发检查
+
+```bash
+./scripts/start_web_console.sh --mode auto --port 8080
+# 或在装有依赖的虚拟环境中
+python3 -m web_console.server --mode demo --port 18080
+# 另一个终端，在装有 pytest 的开发环境中
+python3 -m pytest -q tests/test_web_console.py
+```
+
+后端入口还支持 `--mode ssh --x30-host 192.168.1.106`。协议与数据流见 [WEB_CONSOLE_PLAN.md](WEB_CONSOLE_PLAN.md)。浏览器统计的是 AGW1 下行速率，TCP 22 探测耗时、浏览器心跳和机载 P45E RTT 分开显示。
+
 ## 1. 系统拓扑与网络架构
 
 | 节点 | 角色 | 网络接口与固定 IP | 运行模块 |

@@ -35,7 +35,7 @@ def iter_packets(buffer: bytearray):
         end = HEADER_STRUCT.size + size
         if len(buffer) < end:
             break
-        payload = bytes(buffer[HEADER_STRUCT.size:end])
+        payload = bytes(buffer[HEADER_STRUCT.size : end])
         del buffer[:end]
         if channel != CH_HEARTBEAT:
             yield channel, payload
@@ -104,11 +104,7 @@ def pack_joint_frame(dog_xyzi: np.ndarray, uav_xyzi: np.ndarray, metadata: dict)
     uav_comp = compress_xyzi(uav_xyzi, transpose=True)
     meta_bytes = json.dumps(metadata, separators=(",", ":"), allow_nan=False).encode("utf-8")
     payload = (
-        LEN_STRUCT.pack(len(dog_comp))
-        + dog_comp
-        + LEN_STRUCT.pack(len(uav_comp))
-        + uav_comp
-        + meta_bytes
+        LEN_STRUCT.pack(len(dog_comp)) + dog_comp + LEN_STRUCT.pack(len(uav_comp)) + uav_comp + meta_bytes
     )
     return encode_packet(CH_JOINT, payload)
 
@@ -140,3 +136,48 @@ def pack_status(status_dict: dict) -> bytes:
 
 def unpack_status(payload: bytes) -> dict:
     return json.loads(payload.decode("utf-8"))
+
+
+def validate_control(obj):
+    """Shared command contract for demo, WebSocket and X30 stdin."""
+    models = ("pointpillars", "centerpoint")
+    fields = {
+        "set_dog_config": dict(
+            enabled=bool,
+            model=models,
+            grid=("256", "320"),
+            conf=(0, 1),
+            detect_hz=(0.5, 10),
+            record_enabled=bool,
+        ),
+        "set_uav_config": dict(link_enabled=bool, enabled=bool, lidar_backend=models, lidar_conf=(0.1, 0.8)),
+        "set_stream_budget": dict(dog_max_points=(0, 50000), uav_max_points=(0, 50000), stream_hz=(2, 20)),
+        "coarse": dict(x=(-100, 100), y=(-100, 100), yaw_deg=(-360, 360), force=bool),
+        "clear_trails": {},
+        "reconnect_uav": {},
+        "realign": {},
+    }
+    if not isinstance(obj, dict) or not isinstance(obj.get("cmd"), str) or obj["cmd"] not in fields:
+        raise ValueError("未知控制指令")
+    cmd = obj["cmd"]
+    result = {"cmd": cmd}
+    for key, value in obj.items():
+        if key == "cmd":
+            continue
+        rule = fields[cmd].get(key)
+        if key == "grid":
+            value = str(value)
+        if rule is bool:
+            valid = type(value) is bool
+        elif not rule:
+            valid = False
+        elif isinstance(rule[0], str):
+            valid = value in rule
+        else:
+            valid = type(value) in (int, float) and rule[0] <= value <= rule[1]
+            if key.endswith("_points"):
+                valid = valid and type(value) is int
+        if not valid:
+            raise ValueError("无效配置 " + key)
+        result[key] = value
+    return result

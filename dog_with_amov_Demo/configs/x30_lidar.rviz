@@ -47,9 +47,32 @@ Visualization Manager:
     Use Fixed Frame: true
     Use rainbow: true
     Value: true
+  - Alpha: 1
+    Class: rviz_default_plugins/RobotModel
+    Collision Enabled: false
+    Description File: ""
+    Description Source: Topic
+    Description Topic:
+      Depth: 1
+      Durability Policy: Transient Local
+      History Policy: Keep Last
+      Reliability Policy: Reliable
+      Value: /robot_description
+    Enabled: true
+    Links:
+      All Links Enabled: true
+      Expand Joint Details: false
+      Expand Link Details: false
+      Expand Tree: false
+      Link Tree Style: ""
+    Name: 绝影 X30 真实 URDF 机体模型
+    TF Prefix: ''
+    Update Interval: 0
+    Value: true
+    Visual Enabled: true
   - Class: rviz_default_plugins/MarkerArray
     Enabled: true
-    Name: 绝影 X30 机体位姿
+    Name: 绝影 X30 航向箭头与状态栏
     Topic:
       Depth: 2
       Durability Policy: Volatile
@@ -71,7 +94,11 @@ Visualization Manager:
     Enabled: true
     Frame Timeout: 15
     Frames:
-      All Enabled: true
+      All Enabled: false
+      base_link:
+        Value: true
+      map:
+        Value: true
     Marker Scale: 0.6
     Name: TF 坐标树 (map / base_link)
     Show Arrows: true

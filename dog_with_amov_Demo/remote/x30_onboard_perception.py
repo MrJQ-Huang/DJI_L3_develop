@@ -41,7 +41,7 @@ import numpy as np
 import rospy
 import tf2_ros
 from nav_msgs.msg import Odometry
-from sensor_msgs.msg import PointCloud2
+from sensor_msgs.msg import JointState, PointCloud2
 
 from onboard_detector import (
     DogGroundNormalizer,
@@ -226,6 +226,9 @@ class X30OnboardPerceptionNode:
         self.cloud_sub = rospy.Subscriber(
             args.topic, PointCloud2, self._on_cloud, queue_size=1, buff_size=16 * 1024 * 1024
         )
+        self.js_lock = threading.Lock()
+        self.latest_joint_states = None
+        self.js_sub = rospy.Subscriber("/joint_states", JointState, self._on_joint_states, queue_size=5)
 
     def _write_packet(self, data: bytes):
         if self.out is None:
@@ -246,6 +249,10 @@ class X30OnboardPerceptionNode:
                 [float(p.x), float(p.y), float(p.z)],
                 [float(q.x), float(q.y), float(q.z), float(q.w)],
             )
+
+    def _on_joint_states(self, msg: JointState):
+        with self.js_lock:
+            self.latest_joint_states = (list(msg.name), [round(float(v), 5) for v in msg.position])
 
     def _lookup_pose(self, scan_end_ns: int):
         if scan_end_ns > 0:
@@ -459,6 +466,9 @@ class X30OnboardPerceptionNode:
                 infer_ms = self.latest_infer_ms
                 floor_z = self.latest_floor_z
                 floor_state = self.latest_floor_state
+            with self.js_lock:
+                js = self.latest_joint_states
+                dog_js = (list(js[0]), list(js[1])) if js else ([], [])
 
             meta = {
                 "seq": seq,
@@ -479,6 +489,7 @@ class X30OnboardPerceptionNode:
                 "floor_state": floor_state,
                 "onboard_infer_ms": round(float(infer_ms), 1),
                 "T_map_from_base": {"xyz": xyz, "quat_xyzw": quat},
+                "dog_joint_states": dog_js,
                 "detections": dets,
             }
             try:

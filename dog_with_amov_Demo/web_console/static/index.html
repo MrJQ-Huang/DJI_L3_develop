@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>空地联合感知 · X30 × P450</title>
+    <link rel="stylesheet" href="/static/style.css" />
+  </head>
+  <body>
+    <header>
+      <svg viewBox="0 0 40 40" width="36" height="36" fill="none" stroke="currentColor" stroke-width="2.4">
+        <path d="M3 17 20 7l17 10-17 10zM3 24l17 10 17-10M20 2v13" />
+        <circle cx="20" cy="17" r="3" fill="currentColor" />
+      </svg>
+      <strong>空地联合感知</strong><span class="sub">X30 <i>×</i> AMOV P450</span> <b id="source">初始化</b
+      ><span id="notice"></span><span id="clock"></span>
+    </header>
+    <main>
+      <aside>
+        <section>
+          <h3>观察视角</h3>
+          <div id="views" class="two">
+            <button class="on">自由视角</button><button>全局俯视</button><button>跟随机器狗</button
+            ><button>跟随无人机</button>
+          </div>
+        </section>
+        <section>
+          <h3>场景图层</h3>
+          <div id="layers"></div>
+          <label>点尺寸 <output id="sizeOut">2.0 px</output></label
+          ><input id="size" type="range" min="1" max="6" value="2" step=".5" />
+        </section>
+        <section>
+          <h3>无线点云预算</h3>
+          <div id="budget" class="two">
+            <button>高密</button><button>标准</button><button>省流</button><button>仅模型与框</button>
+          </div>
+          <label
+            >下行频率
+            <select id="hz">
+              <option>5</option>
+              <option>8</option>
+              <option selected>10</option>
+            </select>
+            Hz</label
+          >
+        </section>
+        <section>
+          <h3>融合目标 <b id="count">0</b></h3>
+          <div id="list"></div>
+        </section>
+      </aside>
+      <article id="stage">
+        <div class="strip">
+          <span class="dog">● X30 <em id="dogDist"></em></span
+          ><span class="air">● P450 <em id="airDist"></em></span><span id="points"></span>
+        </div>
+        <div id="labels"></div>
+        <div class="foot">
+          <span>MAP　/　Z ↑　 ·　网格 1 m</span><span>左键旋转　右键平移　滚轮缩放</span
+          ><span id="fps"></span>
+        </div>
+      </article>
+      <aside id="right">
+        <section>
+          <h3>数据源与部署 <b id="conn">等待</b></h3>
+          <div class="row">
+            <input id="host" aria-label="机器狗 IP" value="192.168.1.106" /><button id="live" class="primary">
+              连接实机</button
+            ><button id="demo">仿真</button>
+          </div>
+          <div class="row">
+            <button id="pair">配置免密 SSH</button><button id="sync">同步狗端脚本</button>
+          </div>
+        </section>
+        <section>
+          <h3>通信诊断</h3>
+          <div id="diag"></div>
+        </section>
+        <section>
+          <h3>空地配准 <b id="reg">—</b></h3>
+          <div id="res"></div>
+          <div class="row">
+            <button id="realign">重新自动配准</button><button id="coarse">同向快锁</button
+            ><button id="clear_trails">清空轨迹</button>
+          </div>
+        </section>
+        <section>
+          <h3 class="dog">X30 · 机载识别 <small id="dogState"></small></h3>
+          <label>开启识别<input id="dog_detect_enabled" type="checkbox" /></label>
+          <select id="model" aria-label="狗端模型">
+            <option value="pointpillars320">PointPillars INT8 · 320</option>
+            <option value="pointpillars256">PointPillars INT8 · 256</option>
+            <option value="centerpoint320">CenterPoint FP32 · 320</option>
+          </select>
+          <label
+            >置信度<input id="dog_conf" type="range" min=".1" max=".95" step=".01" /><output
+              id="dogVal"
+            ></output
+          ></label>
+          <label
+            >推理频率
+            <select id="dog_detect_hz">
+              <option>2</option>
+              <option>5</option>
+              <option>6</option>
+              <option>8</option>
+              <option>10</option>
+            </select>
+            Hz</label
+          >
+          <label><span id="record">SSD 录制</span><input id="record_enabled" type="checkbox" /></label>
+        </section>
+        <section>
+          <h3 class="air">P450 · 机载识别 <small id="airState"></small></h3>
+          <label>连接无人机流<input id="uav_link_enabled" type="checkbox" /></label>
+          <label>开启识别<input id="uav_detect_enabled" type="checkbox" /></label>
+          <select id="uav_lidar_model" aria-label="无人机模型">
+            <option value="centerpoint">CenterPoint TensorRT</option>
+            <option value="pointpillars">PointPillars TensorRT</option>
+          </select>
+          <label
+            >置信度<input id="uav_conf" type="range" min=".1" max=".8" step=".01" /><output
+              id="airVal"
+            ></output></label
+          ><button id="reconnect_uav">强制重连</button>
+        </section>
+      </aside>
+    </main>
+    <dialog id="modal">
+      <form id="form">
+        <h3>配对 X30 免密密钥</h3>
+        <p>请先确认已连接可信的机器狗局域网。首次连接将信任并保存主机密钥。</p>
+        <label>设备 IP<input id="ip" required /></label
+        ><label>用户名<input id="user" value="ysc" required /></label
+        ><label>SSH 密码<input id="pass" type="password" autocomplete="off" required /></label>
+        <div class="row">
+          <button type="button" id="cancel">取消</button><button class="primary">生成并配对</button>
+        </div>
+      </form>
+    </dialog>
+    <div id="toast" hidden></div>
+    <script type="module" src="/static/app.js"></script>
+  </body>
+</html>

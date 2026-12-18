@@ -1,0 +1,175 @@
+import argparse
+import asyncio
+import contextlib
+import ipaddress
+import subprocess
+from . import ssh_bridge as ssh, ws_proto as ws
+from .demo_sim import Demo
+from dog_perception.wire_stream import validate_control
+
+
+async def worker(fn, *args):
+    return await asyncio.get_running_loop().run_in_executor(None, fn, *args)
+
+
+class Console:
+    def __init__(self, host):
+        self.host = host
+        self.user = "ysc"
+        self.clients = set()
+        self.mode = "auto"
+        self.tcp = None
+        self.message = ""
+        self.proc = self.source = self.demo = None
+        self.busy = asyncio.Lock()
+
+    def status(self):
+        return dict(
+            mode=self.mode,
+            x30_host=self.host,
+            win_to_x30_tcp_ms=self.tcp,
+            message=self.message,
+            clients=len(self.clients),
+        )
+
+    def publish(self, d, u, m):
+        data = ws.pack_frame(d, u, dict(m, console=self.status()))
+        for q in self.clients:
+            if q.full():
+                q.get_nowait()
+            q.put_nowait(data)
+
+    async def simulate(self):
+        while True:
+            start = asyncio.get_running_loop().time()
+            if self.clients:
+                self.publish(*self.demo.frame())
+            await asyncio.sleep(
+                max(0.001, 1 / self.demo.cfg["stream_hz"] - (asyncio.get_running_loop().time() - start))
+            )
+
+    async def monitor_tcp(self):
+        while True:
+            self.tcp = await worker(ssh.probe, self.host)
+            await asyncio.sleep(5)
+
+    async def live(self):
+        while True:
+            try:
+                self.tcp = await worker(ssh.probe, self.host)
+                if self.tcp is None:
+                    raise OSError("X30 TCP 22 离线")
+                self.message = "正在校验同步机载脚本"
+                await worker(ssh.sync_remote_scripts, self.host, self.user)
+                self.proc = ssh.launch(self.host, self.user)
+                self.message = "正在等待机载首帧"
+                monitor = asyncio.create_task(self.monitor_tcp())
+                frames = ssh.frames(self.proc)
+                while True:
+                    d, u, m = await asyncio.wait_for(worker(next, frames), 40)
+                    self.message = ""
+                    ssh.send(self.proc, dict(cmd="ack", seq=m["seq"]))
+                    self.publish(d, u, m)
+            except (
+                OSError,
+                ValueError,
+                RuntimeError,
+                EOFError,
+                subprocess.SubprocessError,
+                asyncio.TimeoutError,
+            ) as exc:
+                self.message = str(exc) or "机载数据超时"
+            finally:
+                if self.proc:
+                    monitor.cancel()
+                    p, self.proc = self.proc, None
+                    with contextlib.suppress(OSError):
+                        p.stdin.close()
+                        if p.poll() is None:
+                            p.terminate()
+                    await worker(p.wait)
+                    p.stdout.close()
+            await asyncio.sleep(4)
+
+    async def stop(self):
+        if self.source:
+            self.source.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self.source
+            self.source = None
+        for q in self.clients:
+            while not q.empty():
+                q.get_nowait()
+
+    async def switch(self, mode, host):
+        host = str(ipaddress.IPv4Address(host))
+        if mode not in ("auto", "demo", "ssh"):
+            raise ValueError()
+        await self.stop()
+        self.message = ""
+        self.host = host
+        self.tcp = None
+        if mode == "auto":
+            self.tcp = await worker(ssh.probe, host)
+            mode = "ssh" if self.tcp is not None else "demo"
+            if mode == "demo":
+                self.message = "当前机器狗离线，已进入仿真预览，狗开机后点击‘连接实机’即可自动切入"
+        self.mode = mode
+        self.demo = Demo() if mode == "demo" else None
+        self.source = asyncio.create_task(self.simulate() if self.demo else self.live())
+
+    async def control(self, obj):
+        cmd = obj.get("cmd")
+        try:
+            if self.busy.locked():
+                raise RuntimeError("正在切换或配对")
+            async with self.busy:
+                if cmd in ("switch_source_mode", "sync_remote_scripts", "setup_ssh_key"):
+                    host = str(ipaddress.IPv4Address(obj.get("host", self.host)))
+                    user = obj.get("user", self.user)
+                    ssh.ssh(host, user)
+                    if cmd == "setup_ssh_key":
+                        await worker(ssh.setup_ssh_key, host, user, obj["password"])
+                        self.user = user
+                    elif cmd == "sync_remote_scripts":
+                        if self.mode == "ssh":
+                            await self.switch("ssh", host)
+                        else:
+                            await worker(ssh.sync_remote_scripts, host, user)
+                    else:
+                        self.user = user
+                        await self.switch(obj["mode"], host)
+                elif self.demo:
+                    self.demo.control(obj)
+                elif self.proc:
+                    ssh.send(self.proc, validate_control(obj))
+                else:
+                    raise RuntimeError("等待 SSH 连接")
+            return dict(type="ok", cmd=cmd)
+        except (KeyError, OSError, ValueError, TypeError, RuntimeError, subprocess.SubprocessError) as exc:
+            return dict(type="error", message=str(exc)[:400])
+
+
+async def main(args):
+    app = Console(args.x30_host)
+    server = await asyncio.start_server(lambda r, w: ws.handle(r, w, app), args.host, args.port)
+    print(f"http://{args.host}:{args.port}", flush=True)
+    async with server:
+        try:
+            async with app.busy:
+                await app.switch(args.mode, args.x30_host)
+            await server.serve_forever()
+        finally:
+            await app.stop()
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8080)
+    p.add_argument("--mode", choices=["auto", "demo", "ssh"], default="auto")
+    p.add_argument("--x30-host", default="192.168.1.106")
+    try:
+        asyncio.run(main(p.parse_args()))
+    except KeyboardInterrupt:
+        pass
