@@ -21,6 +21,7 @@ import math
 import os
 from pathlib import Path
 import queue
+import signal
 import socket
 import sys
 import threading
@@ -61,6 +62,7 @@ from air_ground_core.registration import (
     RegistrationEngine,
     VehicleStaticReference,
     rigid,
+    static_mask,
     transform_points,
     yaw_transform,
 )
@@ -132,6 +134,94 @@ class JointSessionRecorder:
                 pass
 
 
+class SharedExplorationMap:
+    """Lightweight 64-bit spatial-hashed cumulative map for separated air-ground map sharing."""
+
+    _BIAS = 1 << 20
+
+    def __init__(self, resolution=0.28, dog_capacity=36000, uav_capacity=28000):
+        self.resolution = float(resolution)
+        self.capacities = {"dog": int(dog_capacity), "uav": int(uav_capacity)}
+        self._lock = threading.Lock()
+        self.clear()
+
+    def clear(self):
+        with self._lock:
+            self._keys = {"dog": np.empty(0, dtype=np.int64), "uav": np.empty(0, dtype=np.int64)}
+            self._pts = {
+                "dog": np.empty((0, 4), dtype=np.float32),
+                "uav": np.empty((0, 4), dtype=np.float32),
+            }
+            self._seen = {"dog": np.empty(0, dtype=np.float64), "uav": np.empty(0, dtype=np.float64)}
+            self._last_ingest = {"dog": -1e9, "uav": -1e9}
+
+    def counts(self):
+        with self._lock:
+            return {"dog": int(len(self._keys["dog"])), "uav": int(len(self._keys["uav"]))}
+
+    def points(self, source):
+        with self._lock:
+            return self._pts[source]
+
+    def ingest(self, source, world_pts, boxes_world, center_xyz, now_mono, radius_m=28.0, min_interval_s=0.35):
+        if world_pts is None or len(world_pts) == 0:
+            return
+        with self._lock:
+            if now_mono - self._last_ingest[source] < min_interval_s:
+                return
+            self._last_ingest[source] = now_mono
+
+        pts = np.asarray(world_pts, dtype=np.float32)
+        valid = np.isfinite(pts[:, :3]).all(axis=1)
+        cx, cy = float(center_xyz[0]), float(center_xyz[1])
+        dx = pts[:, 0] - cx
+        dy = pts[:, 1] - cy
+        valid &= (dx * dx + dy * dy <= radius_m * radius_m) & (pts[:, 2] >= -2.2) & (pts[:, 2] <= 24.0)
+        pts = pts[valid]
+        if len(pts) < 16:
+            return
+        if boxes_world:
+            pts = pts[static_mask(pts, boxes_world, margin=0.25)]
+            if len(pts) < 16:
+                return
+        if pts.shape[1] == 3:
+            pts = np.column_stack((pts, np.zeros(len(pts), dtype=np.float32)))
+        else:
+            pts = pts[:, :4]
+
+        ijk = np.floor(pts[:, :3] / self.resolution).astype(np.int64) + self._BIAS
+        if np.any(ijk < 0) or np.any(ijk >= (1 << 21)):
+            return
+        keys = (ijk[:, 0] << 42) | (ijk[:, 1] << 21) | ijk[:, 2]
+        uk, uidx = np.unique(keys, return_index=True)
+        new_pts = pts[uidx]
+        new_seen = np.full(len(uk), float(now_mono), dtype=np.float64)
+
+        with self._lock:
+            old_k = self._keys[source]
+            if len(old_k) == 0:
+                self._keys[source] = uk
+                self._pts[source] = np.ascontiguousarray(new_pts, dtype=np.float32)
+                self._seen[source] = new_seen
+                return
+            # Update existing voxels and append newly discovered voxels
+            cat_k = np.concatenate((uk, old_k))
+            cat_p = np.concatenate((new_pts, self._pts[source]), axis=0)
+            cat_s = np.concatenate((new_seen, self._seen[source]))
+            merged_k, first_idx = np.unique(cat_k, return_index=True)
+            merged_p = cat_p[first_idx]
+            merged_s = cat_s[first_idx]
+            cap = self.capacities[source]
+            if len(merged_k) > cap:
+                keep = np.sort(np.argpartition(merged_s, -cap)[-cap:])
+                merged_k = merged_k[keep]
+                merged_p = merged_p[keep]
+                merged_s = merged_s[keep]
+            self._keys[source] = merged_k
+            self._pts[source] = np.ascontiguousarray(merged_p, dtype=np.float32)
+            self._seen[source] = merged_s
+
+
 class X30JointPerceptionMaster:
     def __init__(self, binary_out, args):
         self.out = binary_out
@@ -158,9 +248,11 @@ class X30JointPerceptionMaster:
         self.preview_normalizer = DogGroundNormalizer()
         self.dog_tracker = PedestrianTracker3D(assoc_gate_m=1.40, max_coast_s=0.80, min_hits=args.min_hits)
 
-        # 2. Air-Ground registration & global target fuser (running directly on X30 .106!)
+        # 2. Air-Ground registration, shared cumulative exploration map & global target fuser
         self.reference = VehicleStaticReference(frames=6, omnidirectional=True, max_radius_m=16.5)
         self.registration = RegistrationEngine(reference=self.reference, stationary=args.uav_stationary)
+        self.shared_map = SharedExplorationMap()
+        self.shared_map_enabled = bool(getattr(args, "shared_map", True))
         self.fuser = GlobalAirGroundObjectFuser()
 
         # 3. AMOV Wi-Fi P45E v2.1 client
@@ -177,6 +269,8 @@ class X30JointPerceptionMaster:
         self._last_uav_connect_try = -1e9
         self._last_uav_stamp_ns = None
         self._world_from_uav_ground = None
+        self._last_valid_uav_cloud = None
+        self._last_valid_uav_mono = -1e9
         self._dog_trail = deque(maxlen=400)
         self._dog_distance_m = 0.0
         self._uav_trail = deque(maxlen=400)
@@ -212,6 +306,7 @@ class X30JointPerceptionMaster:
         self.latest_joint_packet = None
         self.sent_seq = 0
         self.last_acked_seq = 0
+        self.last_client_rx_mono = time.monotonic()
 
         # ROS 1 subscribers on X30
         self.tf_buffer = tf2_ros.Buffer(cache_time=rospy.Duration(5.0))
@@ -344,6 +439,8 @@ class X30JointPerceptionMaster:
             dog_max_points=a.dog_max_points,
             uav_max_points=a.uav_max_points,
             stream_hz=a.stream_hz,
+            anchor_frozen=bool(self.registration.anchor_frozen),
+            shared_map_enabled=bool(self.shared_map_enabled),
         )
 
     def apply_control(self, obj):
@@ -391,7 +488,14 @@ class X30JointPerceptionMaster:
             self._dog_trail.clear()
             self._uav_trail.clear()
             self._dog_distance_m = self._uav_distance_m = 0.0
+        elif cmd == "set_anchor_lock":
+            self.registration.set_anchor_frozen(obj.get("frozen", False))
+        elif cmd == "set_shared_map":
+            self.shared_map_enabled = bool(obj.get("enabled", True))
+        elif cmd == "clear_shared_map":
+            self.shared_map.clear()
         elif cmd == "realign":
+            self._last_valid_uav_cloud = None
             self.registration.reseed()
         elif cmd == "coarse":
             self.registration.reseed(
@@ -675,13 +779,17 @@ class X30JointPerceptionMaster:
                 sys.stderr.write(f"[x30_joint] Failed sending set_config to AMOV: {exc}\n")
         return snap
 
-    def _downsample_cloud(self, pts: np.ndarray, max_pts: int, max_r: float = 26.0) -> np.ndarray:
+    def _downsample_cloud(
+        self, pts: np.ndarray, max_pts: int, max_r: float = 45.0, center_xy=None
+    ) -> np.ndarray:
         if pts is None or len(pts) == 0 or max_pts <= 0:
             return np.empty((0, 4), dtype=np.float32)
         valid = np.isfinite(pts[:, :3]).all(axis=1)
         if max_r > 0:
-            r2 = pts[:, 0] * pts[:, 0] + pts[:, 1] * pts[:, 1]
-            valid &= (r2 <= max_r * max_r) & (pts[:, 2] >= -0.6) & (pts[:, 2] <= 3.6)
+            cx, cy = (float(center_xy[0]), float(center_xy[1])) if center_xy is not None else (0.0, 0.0)
+            dx = pts[:, 0] - cx
+            dy = pts[:, 1] - cy
+            valid &= (dx * dx + dy * dy <= max_r * max_r) & (pts[:, 2] >= -2.5) & (pts[:, 2] <= 25.0)
         roi = pts[valid]
         if len(roi) > max_pts:
             step = max(1, len(roi) // max_pts)
@@ -689,6 +797,36 @@ class X30JointPerceptionMaster:
         if roi.shape[1] == 3:
             roi = np.column_stack((roi, np.zeros(len(roi), dtype=np.float32)))
         return np.ascontiguousarray(roi[:, :4], dtype=np.float32)
+
+    def _compose_wire_cloud(
+        self, live_pts: np.ndarray, source: str, max_pts: int, local_r: float, center_xy
+    ) -> np.ndarray:
+        if max_pts <= 0:
+            return np.empty((0, 4), dtype=np.float32)
+        if not self.shared_map_enabled:
+            return self._downsample_cloud(live_pts, max_pts, local_r, center_xy=center_xy)
+        map_pts = self.shared_map.points(source)
+        if len(map_pts) == 0:
+            return self._downsample_cloud(live_pts, max_pts, local_r, center_xy=center_xy)
+        live_budget = int(max_pts * 0.68) if (live_pts is not None and len(live_pts) > 0) else 0
+        live_sel = self._downsample_cloud(live_pts, live_budget, local_r, center_xy=center_xy)
+        rem_budget = max_pts - len(live_sel)
+        if rem_budget <= 0:
+            return live_sel
+        if center_xy is not None and len(live_sel) > 0:
+            cx, cy = float(center_xy[0]), float(center_xy[1])
+            far_mask = (map_pts[:, 0] - cx) ** 2 + (map_pts[:, 1] - cy) ** 2 > 36.0
+            far_map = map_pts[far_mask]
+        else:
+            far_map = map_pts
+        if len(far_map) == 0:
+            return live_sel
+        if len(far_map) > rem_budget:
+            step = max(1, len(far_map) // rem_budget)
+            far_map = far_map[::step][:rem_budget]
+        if len(live_sel) == 0:
+            return np.ascontiguousarray(far_map[:, :4], dtype=np.float32)
+        return np.ascontiguousarray(np.concatenate((live_sel, far_map[:, :4]), axis=0), dtype=np.float32)
 
     def joint_coordinator_loop(self):
         period_s = 1.0 / max(2.0, float(self.args.stream_hz))
@@ -766,27 +904,54 @@ class X30JointPerceptionMaster:
                 T_world_from_base = T_world_from_map @ T_map_base
                 T_world_from_lidar = T_world_from_map @ T_map_lidar
                 dog_pts_world = transform_points(T_world_from_lidar, xyzi)
+                boxes_world_dog = [
+                    transformed_box(b7, T_world_from_base)
+                    for b7, sc, _ in dog_raw_base
+                    if sc >= self.args.conf
+                ]
+                if pose_valid and self.reference.ready:
+                    self.reference.extend(
+                        dog_pts_world, boxes_world_dog, center_xy=T_world_from_base[:2, 3]
+                    )
+                if pose_valid and self.shared_map_enabled:
+                    self.shared_map.ingest(
+                        "dog", dog_pts_world, boxes_world_dog, T_world_from_base[:3, 3], t0
+                    )
 
-            # 2. Tick RegistrationEngine & ingest AMOV cloud
+            # 2. Tick RegistrationEngine & ingest AMOV cloud (Anchor-and-Hold across separation)
             self.registration.tick(t0)
-            uav_cloud_frame = uav.cloud if uav.state == "connected" else None
-            if uav_cloud_frame is None or t0 - uav_cloud_frame.received_monotonic > 0.65:
-                uav_cloud_frame = None
+            raw_uav_frame = uav.cloud if uav.state == "connected" else None
+            uav_fresh_obs = raw_uav_frame is not None and (t0 - raw_uav_frame.received_monotonic <= 0.85)
+            if not uav_fresh_obs:
                 self._latest_uav_obs = ()
                 self.fuser.invalidate_uav()
-            if uav_cloud_frame is not None and uav_cloud_frame.source_stamp_ns != self._last_uav_stamp_ns:
-                self._last_uav_stamp_ns = uav_cloud_frame.source_stamp_ns
-                tf_uav = self.registration.add_uav(uav_cloud_frame, t0)
+
+            if raw_uav_frame is not None and raw_uav_frame.source_stamp_ns != self._last_uav_stamp_ns:
+                self._last_uav_stamp_ns = raw_uav_frame.source_stamp_ns
+                tf_uav = self.registration.add_uav(raw_uav_frame, t0)
                 if tf_uav is not None:
                     self._world_from_uav_ground = tf_uav
+                    self._last_valid_uav_cloud = raw_uav_frame
+                    self._last_valid_uav_mono = t0
 
-            if self.registration.state == "LOCKED":
+            # Keep last valid UAV cloud across brief Wi-Fi jitter (<2.8s) when anchored so orange cloud never flickers
+            uav_cloud_frame = (
+                raw_uav_frame
+                if (raw_uav_frame is not None and t0 - raw_uav_frame.received_monotonic <= 2.8)
+                else (
+                    self._last_valid_uav_cloud
+                    if (self._last_valid_uav_cloud is not None and t0 - self._last_valid_uav_mono <= 2.8)
+                    else None
+                )
+            )
+
+            if self.registration.is_aligned:
                 if self._locked_at_mono is None:
                     self._locked_at_mono = t0
                     aln = self.registration.alignment
                     if aln is not None:
                         sys.stderr.write(
-                            f"[x30_joint] AIR-GROUND REGISTRATION LOCKED in {t0 - self._lock_started_mono:.2f}s! "
+                            f"[x30_joint] AIR-GROUND REGISTRATION {self.registration.state} in {t0 - self._lock_started_mono:.2f}s! "
                             f"residual={aln.residual_m*100:.1f}cm inliers={aln.inlier_ratio:.0%}\n"
                         )
                         sys.stderr.flush()
@@ -796,6 +961,7 @@ class X30JointPerceptionMaster:
             else:
                 self._locked_at_mono = None
                 self._world_from_uav_ground = None
+                self._last_valid_uav_cloud = None
                 self._latest_uav_obs = ()
                 self.fuser.invalidate_uav()
                 self._uav_trail.clear()
@@ -839,13 +1005,15 @@ class X30JointPerceptionMaster:
                 }
                 self._latest_uav_obs = (
                     uav_observations(uav_cloud_frame, T_w_ug, uav.rgb, uav.camera)
-                    if self.uav_detect_enabled
+                    if (self.uav_detect_enabled and uav_fresh_obs)
                     else ()
                 )
+                uav_boxes_world = []
                 for trk in (uav_cloud_frame.metadata.get("tracks_3d", ()) if self.uav_detect_enabled else ()):
                     box = trk.get("box", ())
                     if len(box) >= 7:
                         wb = transformed_box(tuple(box[:7]), T_w_ug)
+                        uav_boxes_world.append(wb)
                         uav_raw_tracks.append(
                             {
                                 "id": int(trk.get("id", 0)),
@@ -853,6 +1021,8 @@ class X30JointPerceptionMaster:
                                 "box_world": [round(float(v), 3) for v in wb],
                             }
                         )
+                if uav_fresh_obs and self.shared_map_enabled:
+                    self.shared_map.ingest("uav", uav_pts_world, uav_boxes_world, uav_body_pos, t0)
 
             # 4. Build Dog Observations in world_dog frame & run GlobalAirGroundObjectFuser
             dog_strong_obs = []
@@ -906,6 +1076,9 @@ class X30JointPerceptionMaster:
             if aln is not None:
                 aln_info = {
                     "mode": aln.mode,
+                    "anchored": bool(self.registration.anchored),
+                    "frozen": bool(self.registration.anchor_frozen),
+                    "opportunistic_updates": int(self.registration.opportunistic_updates),
                     "residual_cm": (
                         round(float(aln.residual_m * 100.0), 2) if math.isfinite(aln.residual_m) else 0.0
                     ),
@@ -913,8 +1086,14 @@ class X30JointPerceptionMaster:
                 }
 
             uav_lidar_st = dict((uav.statuses or {}).get("lidar", {}))
-            dog_wire = self._downsample_cloud(dog_pts_world, self.args.dog_max_points, self.args.max_range_m)
-            uav_wire = self._downsample_cloud(uav_pts_world, self.args.uav_max_points, self.args.max_range_m)
+            uav_center_xy = uav_pose_world["xyz"][:2] if uav_pose_world else dog_xyz_w[:2]
+            dog_wire = self._compose_wire_cloud(
+                dog_pts_world, "dog", self.args.dog_max_points, self.args.max_range_m, dog_xyz_w[:2]
+            )
+            uav_wire = self._compose_wire_cloud(
+                uav_pts_world, "uav", self.args.uav_max_points, self.args.max_range_m, uav_center_xy
+            )
+            shared_voxels = self.shared_map.counts()
 
             meta = {
                 "mode": "joint_air_ground",
@@ -953,6 +1132,8 @@ class X30JointPerceptionMaster:
                 "registration_state": self.registration.state,
                 "search_attempts": int(self.registration.search_attempts),
                 "alignment": aln_info,
+                "shared_map_voxels": shared_voxels,
+                "dog_reference_points": int(len(self.reference.target)) if self.reference.target is not None else 0,
                 "fused_targets": targets_out,
                 "dog_tracked_count": len(dog_tracked),
                 "dog_joint_states": dog_js,
@@ -1021,6 +1202,14 @@ class X30JointPerceptionMaster:
                 while self.running and (
                     self.latest_joint_packet is None or (self.sent_seq - self.last_acked_seq) >= max_credits
                 ):
+                    if (
+                        (self.sent_seq - self.last_acked_seq) >= max_credits
+                        and (time.monotonic() - self.last_client_rx_mono) > 15.0
+                    ):
+                        sys.stderr.write("[x30_joint] Client ACK timeout (>15s), releasing session and UAV lock\n")
+                        sys.stderr.flush()
+                        self.shutdown("Client ACK timeout")
+                        return
                     self.stream_cond.wait(timeout=0.2)
                     if rospy.is_shutdown():
                         return
@@ -1045,6 +1234,7 @@ class X30JointPerceptionMaster:
             line = line.strip()
             if not line:
                 continue
+            self.last_client_rx_mono = time.monotonic()
             try:
                 obj = json.loads(line)
             except Exception:
@@ -1115,7 +1305,8 @@ def main():
 
     parser.add_argument("--dog-max-points", type=int, default=32000)
     parser.add_argument("--uav-max-points", type=int, default=22000)
-    parser.add_argument("--max-range-m", type=float, default=26.0)
+    parser.add_argument("--max-range-m", type=float, default=45.0)
+    parser.add_argument("--no-shared-map", dest="shared_map", action="store_false", default=True)
     parser.add_argument("--stream-hz", type=float, default=10.0)
     parser.add_argument("--credits", type=int, default=2)
     parser.add_argument("--model-dir", default=str(SCRIPT_DIR / "models"))
@@ -1132,6 +1323,10 @@ def main():
 
     rospy.init_node("x30_joint_perception_master", anonymous=True, disable_signals=True)
     master = X30JointPerceptionMaster(binary_stdout, args)
+    for sig_name in ("SIGTERM", "SIGHUP"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            signal.signal(sig, lambda s, _f: master.shutdown("Signal %s" % s))
 
     t_infer = threading.Thread(target=master.dog_inference_loop, daemon=True, name="DogInfer")
     t_coord = threading.Thread(target=master.joint_coordinator_loop, daemon=True, name="JointCoord")

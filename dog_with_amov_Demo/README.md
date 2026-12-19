@@ -24,8 +24,8 @@ python -m pip install -r requirements-win.txt
 1. 有线连接 X30 内网，使用同网段未占用的 IPv4 地址，或连接热点 `X30021369_5G`。确认本机到 `192.168.1.106` 走正确的网卡，P450 也需接入狗端网络。可用 `Test-NetConnection 192.168.1.106 -Port 22` 检查。
 2. 默认 `--mode auto` 在 TCP 22 不可达时进入仿真。仿真设备遥测、行人、飞行和录制计数均为模拟数据，不写狗端 SSD。仅体验界面时用 `python -m web_console.server --mode demo`，避免自动连接。实机开机后点击“连接实机”。SSH 可达但认证失败时界面会提示错误。
 3. 实机首次使用前请在可信网络核对主机身份，可先用 `ssh ysc@192.168.1.106` 确认指纹。控制台使用 OpenSSH 的 accept-new 策略，自动信任新主机，拒绝已知密钥变更。点击“配置免密 SSH”，输入 IP、用户和密码，或执行 `python scripts/setup_x30_ssh.py`。程序使用 `ssh-keygen` 创建专用无口令密钥 `~/.ssh/id_ed25519_x30`，保留已有密钥，向远端追加公钥并做免密校验。密码通过本机 WebSocket 和一次性 SSH_ASKPASS 子进程环境传递。Windows 配对需要允许 PowerShell Add-Type，已有免密配置可跳过配对。请保护好本机私钥。
-4. 每次实机连接会先在 `/home/ysc/dog_with_amov_bridge/` 校验并替换 `x30_joint_perception.py`、`x30_onboard_perception.py`、`wire_stream.py`，然后拉起联合感知进程。“同步狗端脚本”在仿真模式下只同步，在实机模式下会重连并重置运行时配置。该操作针对已部署的 X30，需预装 ROS Noetic、OpenVINO、SciPy、模型、onboard_detector.py、x30_cloud_sender.py、air_ground_core 和到 P450 的 SSH 密钥。仓库不包含 ONNX 权重。不要同时启动多个实机主控或运行会终止远端主控的 RViz 启动脚本。
-5. 右栏向下滚动可操作双端模型。网页启动的实机会默认开启识别、关闭录制，录制文件保存在狗端 `/home/ysc/dog_with_amov_data/joint_sessions/`。模型加载可能占用数秒，请监测温度和定位状态。快锁采用当前配准模块的同向、前方 1 m 假设，摆位不符时使用自动配准。暂停识别仍保留点云。仅模型与框档停止 X30 向地面站发送点云，机载配准仍需要 P450 点云。AGW1 的 2 mm 量化仅作用于网页下行，地图坐标超过约 ±65.5 m 时显示点会裁剪。
+4. 每次实机连接会先在 `/home/ysc/dog_with_amov_bridge/` 原子校验并同步全套狗端核心模块（`remote/*.py`、`dog_perception/*.py`、`air_ground_core/*.py`），自动清理残留旧会话后拉起联合感知进程。网页右栏提供 **“同步狗端”** 与 **“同步机载”**（经狗端跳板原子更新无人机 `/home/amov/MrJQ_develop/p450_perception/` 核心模块），也可在命令行运行 `python scripts/sync_onboard.py --target all --run-uav-tests` 一键完成双端同步与机载单元测试验收。
+5. **单次配准锚定保持与分离共图（Anchor-and-Hold）**：同场完成首次全局配准（`LOCKED`）或“同向快锁”后，变换矩阵自动持久锚定。当机器狗与无人机向不同区域机动分离（零视场重叠）或遇到无线瞬时抖动时，系统自动切入 **`ANCHORED · 分离保持`** 状态，依托机载 `FAST-LIO` 与狗端 SLAM 独立低漂移里程计持续输出无人机点云与位姿（绝不闪烁清零），并在 `SharedExplorationMap`（`0.28 m` 体素）中实时拼合双机各自探索过的三维共享地图；双机重逢进入高可观重叠区时自动执行带防跳变护栏的机会式回环精修。右栏支持随时勾选 **“冻结当前锚定”**、**“分离累积共图”** 或点击 **“清空共图”**。`AGW1` 下行支持自适应坐标量化比例尺（`±64 m` 内 `2 mm` 精度，超远距分离自动扩展至 `±320 m` 无截断）。
 6. 浏览器关闭后后台继续运行。切换仿真可断开实机，终端 Ctrl+C 停止服务。默认仅回环访问。显式使用 `--host 0.0.0.0` 时远程浏览器仅允许观察，HTTP 无加密或登录验证，请仅在受信任局域网使用。本机管理请打开 127.0.0.1 地址。
 
 ### Linux 启动与开发检查

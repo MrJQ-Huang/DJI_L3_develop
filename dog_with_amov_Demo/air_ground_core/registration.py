@@ -156,8 +156,49 @@ class VehicleStaticReference:
         active_elev = np.flatnonzero(ranges.max(axis=0) > 0)
         self._elev_bounds = (int(active_elev[0]), int(active_elev[-1])) if len(active_elev) else (0, 89)
         self._ray_ranges = ndimage.maximum_filter(ranges, size=3, mode=('wrap', 'nearest'))
+        self._last_extend_xy = (0., 0.)
         self.pending.clear()
         self._pending_primary.clear()
+        return True
+
+    def extend(self, world_points, boxes=(), center_xy=None, min_move_m=2.8, max_points=48_000):
+        """Incrementally expand static reference as the ground robot moves so separated reunions can refine."""
+        if not self.ready or world_points is None or len(world_points) < 40:
+            return False
+        if center_xy is None:
+            center_xy = (0., 0.)
+        cx, cy = float(center_xy[0]), float(center_xy[1])
+        lx, ly = getattr(self, '_last_extend_xy', (0., 0.))
+        if math.hypot(cx - lx, cy - ly) < min_move_m:
+            return False
+        pts = world_points[np.isfinite(world_points[:, :3]).all(axis=1)]
+        dx = pts[:, 0] - cx
+        dy = pts[:, 1] - cy
+        near = (dx * dx + dy * dy <= self.max_radius_m * self.max_radius_m) & (pts[:, 2] >= -.25) & (pts[:, 2] <= 8.0)
+        pts = pts[near]
+        if len(pts) < 40:
+            return False
+        pts = pts[static_mask(pts, boxes)]
+        if len(pts) < 30:
+            return False
+        fresh = downsample(pts, .12, 12_000)[:, :3]
+        merged = downsample(np.concatenate((self.target, fresh), axis=0), .12)
+        if len(merged) > max_points:
+            d2 = (merged[:, 0] - cx) ** 2 + (merged[:, 1] - cy) ** 2
+            keep_idx = np.argpartition(d2, max_points)[:max_points]
+            merged = merged[np.sort(keep_idx)]
+        if len(merged) < 30:
+            return False
+        tree = cKDTree(merged)
+        neighbors = tree.query(merged, k=min(12, len(merged)), workers=2)[1]
+        support = merged[neighbors]
+        support -= support.mean(axis=1, keepdims=True)
+        normals = np.linalg.eigh(np.swapaxes(support, 1, 2) @ support)[1][:, :, 0]
+        self.target = merged
+        self.tree = tree
+        self.normals = normals
+        self._ray_ranges = None
+        self._last_extend_xy = (cx, cy)
         return True
 
     def _ray_bins(self, points):
@@ -180,6 +221,9 @@ class VehicleStaticReference:
             # Farthest neighboring return is conservative at obstacle boundaries.
             # Within the sensor's vertical FOV, an empty ray still counts.
             visible &= (limit == 0) | (distance <= limit + np.maximum(.30, .035 * limit))
+        elif self.tree is not None and len(points):
+            near_dist, _ = self.tree.query(points[:, :3], distance_upper_bound=1.6)
+            visible &= near_dist < 1.6
         return visible
 
     @property
@@ -187,9 +231,11 @@ class VehicleStaticReference:
         return self.tree is not None
 
 
-def ground_from_odometry(metadata):
+def ground_from_odometry(metadata, require_registration_cloud=True):
     odom = metadata.get('odom') or {}
-    if not (metadata.get('registration_cloud') and odom.get('valid') and not odom.get('degenerated')):
+    if require_registration_cloud and not metadata.get('registration_cloud'):
+        return None
+    if not (odom.get('valid') and not odom.get('degenerated')):
         return None
     world_from_body = rigid(Rotation.from_quat(odom['quat_xyzw']).as_matrix(), odom['pos_m'])
     body_from_ground = np.asarray(odom['body_from_ground_frame'])
@@ -235,6 +281,18 @@ class UavSubmapBuilder:
         self.frames.append(transform_points(transform, clean))
         self.last_stamp = stamp
         return transform
+
+    def track_pose(self, metadata):
+        """Compute canonical UAV ground pose from continuous/interpolated FAST-LIO odometry without altering submap."""
+        if self.canonical_from_odom is None:
+            return None
+        pose = ground_from_odometry(metadata, require_registration_cloud=False)
+        if pose is None:
+            return None
+        world_from_ground, identity = pose
+        if self.reset_id is not None and identity != self.reset_id:
+            return None
+        return self.canonical_from_odom @ world_from_ground
 
     def points(self):
         if not self.frames:
@@ -462,7 +520,7 @@ def smooth_se3(previous, updated, amount=.35):
 
 
 class RegistrationEngine:
-    """One background alignment at a time; the last accepted pose drives live frames."""
+    """Anchor-and-Hold registration: single initial alignment + independent LIO dead-reckoning + opportunistic refinement."""
 
     def __init__(self, reference=None, stationary=False, matcher=None):
         from concurrent.futures import ThreadPoolExecutor
@@ -473,6 +531,9 @@ class RegistrationEngine:
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='AirGround alignment')
         self.state = 'WAITING'
         self.alignment = None
+        self.anchored = False
+        self.anchor_frozen = False
+        self.opportunistic_updates = 0
         self.latest_pose = None
         self.last_valid = None
         self.last_start = -math.inf
@@ -483,9 +544,20 @@ class RegistrationEngine:
         self.future = None
         self.search_attempts = 0
 
+    @property
+    def is_aligned(self):
+        return self.state in ('LOCKED', 'ANCHORED') and self.alignment is not None
+
+    def set_anchor_frozen(self, frozen):
+        self.anchor_frozen = bool(frozen)
+        if self.anchor_frozen and self.is_aligned:
+            self.state = 'ANCHORED'
+
     def reseed(self, initial=None, *, force=False):
         self.generation += 1
         self.alignment = None
+        self.anchored = False
+        self.anchor_frozen = False
         self.manual = initial
         self.force_manual = initial is not None and force
         self.last_start = -math.inf
@@ -500,6 +572,8 @@ class RegistrationEngine:
             self.submap.reset_id = incoming
             self.reseed()
         pose = self.submap.push(frame.value, frame.metadata, frame.capture_monotonic)
+        if pose is None and self.anchored:
+            pose = self.submap.track_pose(frame.metadata)
         if incoming is None and previous is not None and self.submap.reset_id != previous:
             self.latest_pose = None
             self.reseed()
@@ -507,14 +581,30 @@ class RegistrationEngine:
             self.latest_pose = pose
             self.last_valid = now
         self.tick(now)
-        if pose is not None and self.state == 'LOCKED':
+        if pose is not None and self.is_aligned:
             return self.alignment.matrix @ pose
         return None
 
+    def _accept_opportunistic(self, candidate):
+        if candidate is None or self.alignment is None:
+            return False
+        if (candidate.inlier_ratio < .45 or candidate.residual_m >= .10
+                or candidate.minimum_eigenvalue < 2e-5):
+            return False
+        delta = inverse(self.alignment.matrix) @ candidate.matrix
+        shift_m = float(np.linalg.norm(delta[:3, 3]))
+        rot_deg = float(np.rad2deg(Rotation.from_matrix(delta[:3, :3]).magnitude()))
+        return shift_m <= 1.25 and rot_deg <= 12.0
+
     def tick(self, now):
-        if self.last_valid is not None and now - self.last_valid > .65 and self.state != 'DEGRADED':
-            self.reseed(self.manual, force=self.force_manual)
-            self.state = 'DEGRADED'
+        if self.last_valid is not None and now - self.last_valid > .65:
+            if self.anchored and self.alignment is not None:
+                # Anchor-and-Hold: keep anchored world transform across transient packet drops / non-overlapping flight
+                if self.state == 'LOCKED':
+                    self.state = 'ANCHORED'
+            elif self.state != 'DEGRADED':
+                self.reseed(self.manual, force=self.force_manual)
+                self.state = 'DEGRADED'
         if self.future is not None and self.future[1].done():
             generation, job = self.future
             self.future = None
@@ -522,30 +612,50 @@ class RegistrationEngine:
                 result = job.result()
                 self.manual = None
                 if result is None:
-                    self.reseed()
-                    self.last_start = now
-                    self.state = 'RELOCALIZING'
+                    if self.anchored and self.alignment is not None:
+                        # Separated / non-overlapping FOV or temporary occlusion: hold anchor via FAST-LIO dead-reckoning
+                        self.state = 'ANCHORED'
+                    else:
+                        self.reseed()
+                        self.last_start = now
+                        self.state = 'RELOCALIZING'
                 else:
-                    if self.alignment is not None:
-                        result = replace(result, matrix=smooth_se3(self.alignment.matrix, result.matrix))
-                    self.alignment = result
-                    self.state = 'LOCKED'
+                    if self.anchored and self.alignment is not None:
+                        if self._accept_opportunistic(result):
+                            self.alignment = replace(
+                                result,
+                                matrix=smooth_se3(self.alignment.matrix, result.matrix, amount=.25),
+                            )
+                            self.opportunistic_updates += 1
+                            self.state = 'ANCHORED' if self.anchor_frozen else 'LOCKED'
+                        else:
+                            self.state = 'ANCHORED'
+                    else:
+                        self.alignment = result
+                        self.anchored = True
+                        self.state = 'ANCHORED' if self.anchor_frozen else 'LOCKED'
         if (not self.reference.ready or self.latest_pose is None or self.last_valid is None
                 or now - self.last_valid > .65):
             return
         if self.force_manual:
             self.alignment = Alignment(self.manual, math.inf, 0., 0., 'forced')
+            self.anchored = True
+            self.anchor_frozen = True
             self.manual, self.force_manual = None, False
-            self.state = 'LOCKED'
+            self.state = 'ANCHORED'
             return
-        if self.future is not None or (self.alignment is not None and self.alignment.mode == 'forced'):
+        if self.future is not None or self.anchor_frozen or (self.alignment is not None and self.alignment.mode == 'forced'):
             return
         interval = now - self.last_start
+        move_gate = .80 if self.state == 'ANCHORED' else .20
+        rot_gate = 10.0 if self.state == 'ANCHORED' else 4.0
+        min_wait = 1.10 if self.state == 'ANCHORED' else .20
+        idle_wait = 1.80 if self.state == 'ANCHORED' else .42
         moved = self.last_search_pose is None or (
-            np.linalg.norm(self.latest_pose[:3, 3] - self.last_search_pose[:3, 3]) > .2 or
+            np.linalg.norm(self.latest_pose[:3, 3] - self.last_search_pose[:3, 3]) > move_gate or
             Rotation.from_matrix(self.latest_pose[:3, :3] @ self.last_search_pose[:3, :3].T).magnitude()
-            > np.deg2rad(4))
-        if interval < .2 or (interval < .42 and not moved):
+            > np.deg2rad(rot_gate))
+        if interval < min_wait or (interval < idle_wait and not moved):
             return
         min_frames = 2 if self.search_attempts == 0 else 3
         if len(self.submap.frames) < min_frames and self.manual is None:
@@ -563,7 +673,7 @@ class RegistrationEngine:
                                                             **options))
 
     def world_from_ground(self):
-        if self.state == 'LOCKED' and self.latest_pose is not None:
+        if self.is_aligned and self.latest_pose is not None:
             return self.alignment.matrix @ self.latest_pose
         return None
 

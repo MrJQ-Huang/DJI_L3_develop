@@ -35,10 +35,13 @@ class Demo:
             dog_max_points=20000,
             uav_max_points=12000,
             stream_hz=10,
+            anchor_frozen=False,
+            shared_map_enabled=True,
         )
         self.start = time.monotonic()
         self.lock = self.connect = self.loading = 0
         self.retries = self.seq = self.recorded = 0
+        self.map_voxels = [4200, 2600]
         self.reset()
         self.rng = r = np.random.default_rng(31)
         ground = r.uniform([-15, -11, 0], [15, 11, 0.01], (28000, 3))
@@ -89,7 +92,17 @@ class Demo:
             self.connect = now + 0.6
             self.lock = now + 1.5
         if cmd in ("realign", "coarse"):
+            if cmd == "realign":
+                c["anchor_frozen"] = False
+            elif o.get("force"):
+                c["anchor_frozen"] = True
             self.lock = now + (2 if cmd == "realign" else 0.3)
+        if cmd == "set_anchor_lock":
+            c["anchor_frozen"] = o.get("frozen", False)
+        if cmd == "set_shared_map":
+            c["shared_map_enabled"] = o.get("enabled", True)
+        if cmd == "clear_shared_map":
+            self.map_voxels = [0, 0]
 
     def cloud(self, points, n):
         return points[self.rng.integers(0, len(points), n)] + self.rng.normal(0, 0.014, (n, 3))
@@ -179,6 +192,13 @@ class Demo:
             uav_input_points=21020 if link else 0,
             uav_rtt_ms=4 + sin(t) if link else None,
         )
+        if c["shared_map_enabled"]:
+            self.map_voxels[0] = min(36000, self.map_voxels[0] + 18)
+            if aligned:
+                self.map_voxels[1] = min(28000, self.map_voxels[1] + 14)
+        reg_state = (
+            ("ANCHORED" if c["anchor_frozen"] else "LOCKED") if aligned else "SEARCHING" if link else "WAITING"
+        )
         meta = dict(
             seq=self.seq,
             active_config=c.copy(),
@@ -198,8 +218,20 @@ class Demo:
                 if state == "running"
                 else None
             ),
-            registration_state="LOCKED" if aligned else "SEARCHING" if link else "WAITING",
-            alignment=dict(residual_cm=4 + 0.3 * sin(t), inlier_ratio=0.91) if aligned else None,
+            registration_state=reg_state,
+            alignment=(
+                dict(
+                    mode="forced" if c["anchor_frozen"] else "auto",
+                    anchored=True,
+                    frozen=c["anchor_frozen"],
+                    opportunistic_updates=3,
+                    residual_cm=4 + 0.3 * sin(t),
+                    inlier_ratio=0.91,
+                )
+                if aligned
+                else None
+            ),
+            shared_map_voxels=dict(dog=self.map_voxels[0], uav=self.map_voxels[1]),
             uav_submap_frames=16 if aligned else 0,
             sim_recorded_frames=self.recorded,
         )

@@ -65,3 +65,23 @@ class LioBridgeTest(unittest.TestCase):
         np.testing.assert_allclose(moved[0]['box'][:3], [2.75, .2, .8])
         np.testing.assert_allclose(transform_points(rigid(np.eye(3), current.position), moved[0]['box'][:3]),
                                    tracks[0]['box'][:3])
+
+    def test_high_speed_separation_and_interpolated_fallback(self):
+        bridge = LioBridge(np.eye(4))
+        pose = {'level_from_lidar': np.eye(3), 'uav_height_m': 1.2}
+        t0 = 2_000_000_000
+        # 12 m/s outdoor separation flight at 10 Hz (1.2 m per 0.1 s step) must NOT trigger reset_id
+        for idx in range(5):
+            bridge.add_odometry(odom(t0 + idx * 100_000_000, idx * 1.2))
+        self.assertEqual(bridge.reset_id, 0)
+        # Microsecond-shifted cloud stamp pairs via SLERP interpolation
+        t_cloud = t0 + 250_000_000
+        bridge.add_raw(ScanReference(t_cloud, 5.0, 5, pose))
+        bridge.add_cloud(NS(header=header(t_cloud, 'uav1/lidar_link'), width=4))
+        sample = bridge.select_scan(5.1)
+        self.assertIsNotNone(sample)
+        self.assertAlmostEqual(float(sample[1].position[0]), 3.0, places=5)
+        # Continuous fallback odometry when deskewed cloud lags by one callback
+        fb = bridge.fallback_odometry(t0 + 350_000_000)
+        self.assertIsNotNone(fb)
+        self.assertAlmostEqual(float(fb.position[0]), 4.2, places=5)

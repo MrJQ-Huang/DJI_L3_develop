@@ -274,7 +274,20 @@ class Perception:
                 with self.camera_lock:
                     nearest_rgb = self.closest_rgb(reference.receipt)
             else:
-                odom_meta = {'valid': False, 'reset_id': self.lio.reset_id, 'degenerated': False}
+                odometry = self.lio.fallback_odometry(raw.end_ns)
+                if odometry is not None:
+                    ground_transform = body_from_ground(self.lio.body_from_lidar, reference.pose)
+                    lvl = np.asarray(reference.pose['level_from_lidar'], dtype=np.float32)
+                    view = np.asarray(raw.points, dtype=np.float32).copy()
+                    view[:, :3] = view[:, :3] @ lvl.T
+                    view[:, 2] += float(reference.pose['uav_height_m'])
+                    if settings.map_ceiling_z is not None:
+                        view = view[view[:, 2] <= settings.map_ceiling_z]
+                    odom_meta = self.lio.metadata(odometry, ground_transform, reference.pose['imu_valid'])
+                    odom_meta['lio_interpolated'] = True
+                    tracks = self.lio.move_tracks(result, odometry, ground_transform)
+                else:
+                    odom_meta = {'valid': False, 'reset_id': self.lio.reset_id, 'degenerated': False}
         cloud = PointCloud2(header=raw.header, height=1, width=len(view), fields=POINT_FIELDS,
                             is_dense=True, point_step=16, row_step=len(view) * 16,
                             data=array('B', view.astype('<f4', copy=False).tobytes()))

@@ -14,7 +14,7 @@ function toast(msg) {
 }
 T.Object3D.DEFAULT_UP.set(0, 0, 1);
 const scene = new T.Scene(),
-  camera = new T.PerspectiveCamera(48, 1, 0.025, 180);
+  camera = new T.PerspectiveCamera(48, 1, 0.025, 450);
 camera.up.set(0, 0, 1);
 camera.position.set(8, -12, 8);
 const stage = $("stage"),
@@ -29,12 +29,12 @@ new ResizeObserver(() => {
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.target.z = 0.7;
 controls.enableDamping = true;
-controls.maxDistance = 76;
+controls.maxDistance = 220;
 controls.minDistance = 0.65;
 controls.maxPolarAngle = Math.PI * 0.499;
 const sun = new T.DirectionalLight(0xffffff, 2.4);
 sun.position.set(5, -5, 10);
-const grid = new T.GridHelper(60, 60, 0x517383, 0x253b4b);
+const grid = new T.GridHelper(120, 120, 0x517383, 0x253b4b);
 grid.rotation.x = Math.PI / 2;
 grid.position.z = -0.02;
 scene.add(grid, sun, new T.HemisphereLight(0xe0f4ff, 0x9aaabd, 2));
@@ -98,8 +98,8 @@ function buffer(color, kind) {
     if (n) attr.addUpdateRange(0, n * 3);
     attr.needsUpdate = true;
   };
-  obj.cloud = (view, start, n) => {
-    for (let i = 0; i < n * 3; i++) attr.array[i] = view.getInt16(start + i * 2, true) * 0.002;
+  obj.cloud = (view, start, n, scale = 0.002) => {
+    for (let i = 0; i < n * 3; i++) attr.array[i] = view.getInt16(start + i * 2, true) * scale;
     obj.commit(n);
   };
   obj.path = (pts) => {
@@ -255,27 +255,43 @@ function ui(m) {
     s = m.console;
   if (!$("host").dataset.edited) $("host").value = s.x30_host;
   text("source", s.mode === "demo" ? "离线仿真" : "实机 SSH");
-  text("notice", m.dog_model_error || t.uav_config_error || s.message);
+  text("notice", m.dog_model_error || t.uav_config_error || (m.uav_state === "error" ? m.uav_message : "") || s.message);
   text("conn", s.mode === "demo" ? "DEMO" : "LIVE");
   text("dogDist", fmt(m.dog_pose_world?.distance_m, 1, " m"));
   text("airDist", fmt(m.uav_pose_world?.distance_m, 1, " m"));
-  text("reg", m.registration_state);
-  $("reg").style.color = m.registration_state === "LOCKED" ? "#50e6bf" : "#ffba69";
+  text("reg", m.registration_state === "ANCHORED" ? "ANCHORED · 分离保持" : m.registration_state);
+  $("reg").style.color =
+    m.registration_state === "LOCKED"
+      ? "#50e6bf"
+      : m.registration_state === "ANCHORED"
+        ? "#54d6ff"
+        : "#ffba69";
   text(
     "res",
     "残差 " +
       fmt(m.alignment?.residual_cm, 1, " cm") +
       "　内点 " +
       fmt(m.alignment?.inlier_ratio * 100, 0, "%") +
-      "　子图 " +
-      m.uav_submap_frames +
-      " 帧",
+      "　回环 " +
+      (m.alignment?.opportunistic_updates ?? 0),
   );
+  const mv = m.shared_map_voxels;
+  $("mapRes").innerHTML =
+    "<span>共享共图 (0.28m)</span><span>" +
+    (mv ? "狗 " + mv.dog.toLocaleString() + " · 机 " + mv.uav.toLocaleString() : "—") +
+    "</span>";
   text("dogState", m.dog_model_state);
   text("airState", [t.uav_config_state, t.uav_lidar_state].filter(Boolean).join(" · ") || "—");
   text("record", s.mode === "demo" ? "模拟录制 · " + m.sim_recorded_frames + " 帧" : "SSD 录制");
-  for (const k of ["dog_detect_enabled", "uav_link_enabled", "uav_detect_enabled", "record_enabled"])
-    $(k).checked = c[k];
+  for (const k of [
+    "dog_detect_enabled",
+    "uav_link_enabled",
+    "uav_detect_enabled",
+    "record_enabled",
+    "anchor_frozen",
+    "shared_map_enabled",
+  ])
+    $(k).checked = Boolean(c[k]);
   for (const [id, v] of Object.entries({
     model: c.dog_model + c.dog_grid,
     uav_lidar_model: c.uav_lidar_model,
@@ -356,8 +372,9 @@ function update(data) {
   received = performance.now();
   frames++;
   bytes += data.byteLength;
-  dc.cloud(v, 16 + n, d);
-  uc.cloud(v, 16 + n + d * 6, u);
+  const scale = m.coord_scale || 0.002;
+  dc.cloud(v, 16 + n, d, scale);
+  uc.cloud(v, 16 + n + d * 6, u, scale);
   text("points", (d + u).toLocaleString() + " PTS");
   dt.path(m.dog_trail);
   ut.path(m.uav_trail);
@@ -391,7 +408,8 @@ function connect() {
     if (r.type === "web_pong") rtt = fmt(performance.now() - r.client_ts, 1, " ms");
     else if (r.type === "error") toast(r.message);
     else if (r.cmd === "setup_ssh_key") toast("SSH 配对成功");
-    else if (r.cmd === "sync_remote_scripts") toast("同步请求已处理，请查看连接状态");
+    else if (r.cmd === "sync_remote_scripts") toast("狗端全量模块已同步");
+    else if (r.cmd === "sync_uav_scripts") toast("无人机机载模块已同步");
   };
 }
 connect();
@@ -433,8 +451,12 @@ for (const id of ["live", "demo"])
       user: $("user").value,
     });
 $("sync").onclick = () => {
-  toast("正在同步脚本…");
+  toast("正在同步狗端全量脚本…");
   send("sync_remote_scripts", { host: $("host").value, user: $("user").value });
+};
+$("sync_uav").onclick = () => {
+  toast("正在经狗端跳板同步无人机机载脚本…");
+  send("sync_uav_scripts", { host: $("host").value, user: $("user").value });
 };
 $("pair").onclick = () => {
   $("ip").value = $("host").value;
@@ -457,6 +479,8 @@ const dogCmd = (o) => send("set_dog_config", o),
   airCmd = (o) => send("set_uav_config", o);
 $("dog_detect_enabled").onchange = (e) => dogCmd({ enabled: e.target.checked });
 $("record_enabled").onchange = (e) => dogCmd({ record_enabled: e.target.checked });
+$("anchor_frozen").onchange = (e) => send("set_anchor_lock", { frozen: e.target.checked });
+$("shared_map_enabled").onchange = (e) => send("set_shared_map", { enabled: e.target.checked });
 $("uav_detect_enabled").onchange = (e) => airCmd({ enabled: e.target.checked });
 $("uav_link_enabled").onchange = (e) => airCmd({ link_enabled: e.target.checked });
 $("model").onchange = (e) => dogCmd({ model: e.target.value.slice(0, -3), grid: e.target.value.slice(-3) });
@@ -470,7 +494,7 @@ budgets.forEach(
     ($("budget").children[i].onclick = () =>
       send("set_stream_budget", { dog_max_points: d, uav_max_points: u })),
 );
-for (const id of ["realign", "clear_trails", "reconnect_uav"]) $(id).onclick = () => send(id);
+for (const id of ["realign", "clear_trails", "clear_shared_map", "reconnect_uav"]) $(id).onclick = () => send(id);
 $("coarse").onclick = () => {
   if (confirm("确认机头同向、无人机位于前方 1 m？强制快锁会覆盖当前配准。"))
     send("coarse", { x: 1, y: 0, yaw_deg: 0, force: true });

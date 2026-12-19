@@ -124,13 +124,17 @@ class Console:
             if self.busy.locked():
                 raise RuntimeError("正在切换或配对")
             async with self.busy:
-                if cmd in ("switch_source_mode", "sync_remote_scripts", "setup_ssh_key"):
+                if cmd in ("switch_source_mode", "sync_remote_scripts", "sync_uav_scripts", "setup_ssh_key"):
                     host = str(ipaddress.IPv4Address(obj.get("host", self.host)))
                     user = obj.get("user", self.user)
                     ssh.ssh(host, user)
                     if cmd == "setup_ssh_key":
                         await worker(ssh.setup_ssh_key, host, user, obj["password"])
                         self.user = user
+                    elif cmd == "sync_uav_scripts":
+                        await worker(ssh.sync_uav_scripts, host, user)
+                        if self.mode == "ssh":
+                            await self.switch("ssh", host)
                     elif cmd == "sync_remote_scripts":
                         if self.mode == "ssh":
                             await self.switch("ssh", host)

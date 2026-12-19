@@ -143,7 +143,7 @@ class LioBridge:
                     return
                 dt = (stamp - last.stamp) / SECOND
                 delta = position - last.position
-                if not 0 < dt < .75 or np.linalg.norm(delta) > .45 + 5 * dt:
+                if not 0 < dt < .75 or np.linalg.norm(delta) > .65 + 16.0 * dt:
                     self.reset_id += 1
                     self.raw.clear()
                     self.odometry.clear()
@@ -177,14 +177,23 @@ class LioBridge:
         with self.lock:
             poses = {sample.stamp: sample for sample in self.odometry}
             for stamp, cloud in reversed(self.clouds):
-                if stamp <= self.last_cloud_ns or stamp not in poses:
+                if stamp <= self.last_cloud_ns:
+                    continue
+                odom_sample = poses.get(stamp) or self.interpolate(self.odometry, stamp)
+                if odom_sample is None:
                     continue
                 match = min(self.raw, key=lambda item: abs(item.end_ns - stamp), default=None)
                 if match is None or abs(match.end_ns - stamp) >= 50_000_000 or receipt - match.receipt > .55:
                     continue
                 self.last_cloud_ns = stamp
-                return cloud, poses[stamp], match
+                return cloud, odom_sample, match
         return None
+
+    def fallback_odometry(self, stamp_ns_val):
+        with self.lock:
+            if not self.odometry:
+                return None
+            return self.interpolate(self.odometry, stamp_ns_val)
 
     def move_tracks(self, result, current, body_from_current_ground):
         if result is None:

@@ -15,12 +15,24 @@ LIMIT = 65536
 
 
 def pack_frame(dog, uav, meta):
-    def xyz(points):
-        a = np.asarray(points)[:, :3]
-        return np.clip(np.rint(a * 500), -32768, 32767).astype("<i2").tobytes()
+    dog_a = np.asarray(dog)[:, :3] if len(dog) else np.empty((0, 3), dtype=np.float32)
+    uav_a = np.asarray(uav)[:, :3] if len(uav) else np.empty((0, 3), dtype=np.float32)
+    inv_scale = 500.0
+    if "mode" in meta:
+        max_abs = max(
+            float(np.abs(dog_a).max()) if len(dog_a) else 0.0,
+            float(np.abs(uav_a).max()) if len(uav_a) else 0.0,
+        )
+        if max_abs > 64.0:
+            coord_scale = round(max(0.002, min(0.02, max_abs / 32000.0)), 5)
+            inv_scale = 1.0 / coord_scale
+            meta = dict(meta, coord_scale=coord_scale)
+
+    def xyz(a):
+        return np.clip(np.rint(a * inv_scale), -32768, 32767).astype("<i2").tobytes()
 
     data = json.dumps(meta, separators=(",", ":"), allow_nan=False).encode()
-    return HEADER.pack(b"AGW1", len(data), len(dog), len(uav)) + data + xyz(dog) + xyz(uav)
+    return HEADER.pack(b"AGW1", len(data), len(dog_a), len(uav_a)) + data + xyz(dog_a) + xyz(uav_a)
 
 
 def accept_key(key):

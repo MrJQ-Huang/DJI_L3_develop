@@ -55,10 +55,12 @@ def test_script_sync(monkeypatch, tmp_path):
     ssh.sync_remote_scripts("127.0.0.1", "ysc")
     for f in ssh.FILES:
         assert (tmp_path / Path(f).name).read_bytes() == (ROOT / f).read_bytes()
+    for f in ssh.CORE_FILES:
+        assert (tmp_path / f).read_bytes() == (ROOT / f).read_bytes()
 
 
 def test_py38():
-    for p in list((ROOT / "web_console").glob("*.py")) + [ROOT / f for f in ssh.FILES]:
+    for p in list((ROOT / "web_console").glob("*.py")) + [ROOT / f for f in ssh.FILES + ssh.CORE_FILES]:
         ast.parse(p.read_text(encoding="utf8"), feature_version=8)
 
 
@@ -362,3 +364,93 @@ sys.stdin.read()
             await a.stop()
 
     asyncio.run(run())
+
+
+def test_anchor_and_hold_separation_and_adaptive_scale():
+    from air_ground_core.registration import Alignment, RegistrationEngine, yaw_transform
+
+    # 1) Adaptive AGW1 scale beyond +-64m for outdoor separated map sharing
+    far_pts = np.array([[120.0, -95.0, 12.0, 10.0]], dtype=np.float32)
+    packed = ws.pack_frame(far_pts, far_pts[:0], {"mode": "joint_air_ground"})
+    _, jlen, dc, _ = ws.HEADER.unpack_from(packed)
+    meta = json.loads(packed[16 : 16 + jlen])
+    scale = meta["coord_scale"]
+    assert dc == 1 and scale > 0.002
+    qx, qy, qz = struct.unpack_from("<3h", packed, 16 + jlen)
+    assert abs(qx * scale - 120.0) < 0.02 and abs(qy * scale + 95.0) < 0.02
+
+    # 2) Anchor-and-Hold across non-overlapping separation, packet jitter, and outlier rejection
+    results = [
+        Alignment(yaw_transform(2.0, -3.0, yaw_deg=90.0), 0.03, 0.55, 1e-4),
+        None,  # Separated / non-overlapping FOV -> must hold anchor in ANCHORED state!
+        Alignment(yaw_transform(12.0, 8.0, yaw_deg=-40.0), 0.04, 0.52, 1e-4),  # Symmetric outlier jump -> reject!
+        Alignment(yaw_transform(2.15, -2.92, yaw_deg=91.0), 0.035, 0.58, 1e-4),  # Valid reunion -> refine!
+    ]
+
+    class StubRef:
+        ready = True
+
+    class StubMatcher:
+        def align(self, reference, source, initial=None, **kw):
+            return results.pop(0)
+
+    eng = RegistrationEngine(reference=StubRef(), matcher=StubMatcher())
+    try:
+        meta_frame = {
+            "registration_cloud": True,
+            "pose": {"floor_valid": True},
+            "odom": {
+                "valid": True,
+                "degenerated": False,
+                "reset_id": 0,
+                "pos_m": [0.0, 0.0, 0.0],
+                "quat_xyzw": [0.0, 0.0, 0.0, 1.0],
+                "body_from_ground_frame": np.eye(4).tolist(),
+            },
+        }
+        pts = np.ones((40, 4), dtype=np.float32)
+        for idx in range(3):
+            f = SimpleNamespace(value=pts, metadata=meta_frame, capture_monotonic=1.0 + idx * 0.1)
+            eng.add_uav(f, 1.0 + idx * 0.1)
+        for _ in range(50):
+            eng.tick(1.3)
+            if eng.state == "LOCKED":
+                break
+            time.sleep(0.01)
+        assert eng.state == "LOCKED" and eng.anchored
+
+        # Separation: UAV moves 25m away with zero overlap (matcher returns None)
+        sep_meta = json.loads(json.dumps(meta_frame))
+        sep_meta["odom"]["pos_m"] = [25.0, -10.0, 4.0]
+        eng.add_uav(SimpleNamespace(value=pts, metadata=sep_meta, capture_monotonic=3.0), 3.0)
+        for _ in range(50):
+            eng.tick(3.1)
+            if eng.future is None:
+                break
+            time.sleep(0.01)
+        assert eng.state == "ANCHORED" and eng.is_aligned and eng.world_from_ground() is not None
+
+        # Packet jitter (>0.65s gap) must NOT clear anchored matrix
+        eng.tick(4.5)
+        assert eng.state == "ANCHORED" and eng.alignment is not None
+
+        # Symmetric jump outlier must be rejected, preserving the original anchor near (2, -3)
+        eng.add_uav(SimpleNamespace(value=pts, metadata=sep_meta, capture_monotonic=5.0), 5.0)
+        for _ in range(50):
+            eng.tick(6.5)
+            if eng.future is None and eng.last_start >= 5.0:
+                break
+            time.sleep(0.01)
+        assert eng.state == "ANCHORED" and abs(eng.alignment.matrix[0, 3] - 2.0) < 0.1
+
+        # Valid opportunistic reunion smoothly refines anchor and returns to LOCKED
+        sep_meta["odom"]["pos_m"] = [26.5, -10.0, 4.0]
+        eng.add_uav(SimpleNamespace(value=pts, metadata=sep_meta, capture_monotonic=8.5), 8.5)
+        for _ in range(50):
+            eng.tick(8.6)
+            if eng.future is None and eng.last_start >= 8.5:
+                break
+            time.sleep(0.01)
+        assert eng.state == "LOCKED" and eng.opportunistic_updates == 1
+    finally:
+        eng.close()

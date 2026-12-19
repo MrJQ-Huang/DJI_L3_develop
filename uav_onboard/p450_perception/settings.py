@@ -33,7 +33,7 @@ class Settings:
                 if key in ('ceiling_z', 'map_ceiling_z') and value is None:
                     changes[key] = value
                     continue
-                bounds = {'lidar_conf': (0.10, 0.80), 'rgb_conf': (0.15, 0.85), 'ceiling_z': (0.50, 12), 'map_ceiling_z': (0.50, 12)}
+                bounds = {'lidar_conf': (0.10, 0.80), 'rgb_conf': (0.15, 0.85), 'ceiling_z': (0.50, 30), 'map_ceiling_z': (0.50, 30)}
                 low, high = bounds[key]
                 if type(value) not in (float, int) or not math.isfinite(value) or not low <= value <= high:
                     raise ValueError(f'{key} must be between {low} and {high}')

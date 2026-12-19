@@ -70,7 +70,8 @@
             ><button id="demo">仿真</button>
           </div>
           <div class="row">
-            <button id="pair">配置免密 SSH</button><button id="sync">同步狗端脚本</button>
+            <button id="pair">配置免密 SSH</button><button id="sync">同步狗端</button
+            ><button id="sync_uav">同步机载</button>
           </div>
         </section>
         <section>
@@ -80,9 +81,12 @@
         <section>
           <h3>空地配准 <b id="reg">—</b></h3>
           <div id="res"></div>
+          <div id="mapRes" class="metric"></div>
+          <label>冻结当前锚定<input id="anchor_frozen" type="checkbox" /></label>
+          <label>分离累积共图<input id="shared_map_enabled" type="checkbox" checked /></label>
           <div class="row">
-            <button id="realign">重新自动配准</button><button id="coarse">同向快锁</button
-            ><button id="clear_trails">清空轨迹</button>
+            <button id="realign">重新配准</button><button id="coarse">同向快锁</button
+            ><button id="clear_shared_map">清空共图</button><button id="clear_trails">清轨迹</button>
           </div>
         </section>
         <section>
