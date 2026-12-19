@@ -159,6 +159,7 @@ class UavStreamClient:
         self._stop = threading.Event()
         self._thread = None
         self._process = None
+        self._pending_ack_seq = None
         self.clock = ClockAlignment()
 
     def start(self):
@@ -200,6 +201,9 @@ class UavStreamClient:
         snapshot = self.latest.read()
         if channel == POINTS:
             body, meta = split_payload(payload)
+            pseq = meta.get('points_seq')
+            if isinstance(pseq, int):
+                self._pending_ack_seq = pseq
             cloud = decode_cloud(body)
             snapshot = replace(snapshot, cloud=self._frame(cloud.xyzi(), meta, cloud.header.stamp_ns, when))
         elif channel == RGB:
@@ -303,11 +307,20 @@ class UavStreamClient:
                     raise RuntimeError('机载数据流超时')
                 if self.latest.read().state != 'connected':
                     continue
+                wrote = False
+                if self._pending_ack_seq is not None:
+                    ack_seq, self._pending_ack_seq = self._pending_ack_seq, None
+                    process.stdin.write((json.dumps({'cmd': 'ack', 'seq': ack_seq}) + '\n').encode())
+                    wrote = True
                 while not self._commands.empty():
                     process.stdin.write((self._commands.get_nowait() + '\n').encode())
+                    wrote = True
                 if timestamp >= next_ping:
                     process.stdin.write((json.dumps(self.clock.ping(timestamp)) + '\n').encode())
                     next_ping = timestamp + 2
+                    wrote = True
+                if wrote:
+                    process.stdin.flush()
 
     @staticmethod
     def _terminate(process):

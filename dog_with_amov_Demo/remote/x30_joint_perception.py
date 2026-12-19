@@ -266,6 +266,8 @@ class X30JointPerceptionMaster:
         )
         self.uav_client = None
         self._uav_config_sent = False
+        self._active_uav_tier = None
+        self._last_tier_switch_mono = -1e9
         self._last_uav_connect_try = -1e9
         self._last_uav_stamp_ns = None
         self._world_from_uav_ground = None
@@ -415,10 +417,15 @@ class X30JointPerceptionMaster:
         )
         return data
 
-    def uav_settings(self):
+    def uav_settings(self, max_pts_override=None, credits_override=None):
+        uav_max = getattr(self.args, "uav_max_points", 12000)
+        default_pts = max(3500, min(14000, int(uav_max) if uav_max > 0 else 6000))
         return dict(
             enabled=self.uav_detect_enabled,
             map_stream=True,
+            rgb_stream=False,
+            stream_credits=int(credits_override if credits_override is not None else 2),
+            max_cloud_points=int(max_pts_override if max_pts_override is not None else default_pts),
             lidar_backend=self.args.uav_lidar_model,
             lidar_conf=self.args.uav_conf,
         )
@@ -484,6 +491,8 @@ class X30JointPerceptionMaster:
             for key in ("dog_max_points", "uav_max_points", "stream_hz"):
                 if key in obj:
                     setattr(a, key, obj[key])
+            if "uav_max_points" in obj:
+                self._uav_config_sent = False
         elif cmd == "clear_trails":
             self._dog_trail.clear()
             self._uav_trail.clear()
@@ -769,14 +778,44 @@ class X30JointPerceptionMaster:
 
         if snap.state == "connected" and not self._uav_config_sent:
             try:
-                self.uav_client.send(dict(cmd="set_config", **self.uav_settings()))
+                cfg = self.uav_settings()
+                self.uav_client.send(dict(cmd="set_config", **cfg))
                 self._uav_config_sent = True
+                self._active_uav_tier = (cfg["max_cloud_points"], cfg["stream_credits"])
+                self._last_tier_switch_mono = now
                 sys.stderr.write(
                     f"[x30_joint] Connected to AMOV ({self.args.uav_host}) P45E v2.1; enabled map_stream + {self.args.uav_lidar_model}\n"
                 )
                 sys.stderr.flush()
             except Exception as exc:
                 sys.stderr.write(f"[x30_joint] Failed sending set_config to AMOV: {exc}\n")
+        elif snap.state == "connected" and getattr(self, "_uav_config_sent", False):
+            # Adaptive wireless point-budget throttling during ANCHORED separation or degraded Wi-Fi
+            age_s = (now - snap.cloud.received_monotonic) if snap.cloud is not None else 0.0
+            rtt = snap.rtt_ms if snap.rtt_ms is not None else 0.0
+            weak_link = rtt > 35.0 or age_s > 0.32
+            if self.registration.anchored and (self.registration.state == "ANCHORED" or weak_link):
+                want_tier = (1600 if weak_link else 3600, 1 if weak_link else 2)
+            elif weak_link:
+                want_tier = (4200, 1)
+            else:
+                base_cfg = self.uav_settings()
+                want_tier = (base_cfg["max_cloud_points"], 2)
+            if (
+                want_tier != getattr(self, "_active_uav_tier", None)
+                and (now - getattr(self, "_last_tier_switch_mono", -1e9)) >= 2.5
+            ):
+                try:
+                    self.uav_client.send(
+                        dict(
+                            cmd="set_config",
+                            **self.uav_settings(max_pts_override=want_tier[0], credits_override=want_tier[1]),
+                        )
+                    )
+                    self._active_uav_tier = want_tier
+                    self._last_tier_switch_mono = now
+                except Exception:
+                    pass
         return snap
 
     def _downsample_cloud(
@@ -909,10 +948,21 @@ class X30JointPerceptionMaster:
                     for b7, sc, _ in dog_raw_base
                     if sc >= self.args.conf
                 ]
-                if pose_valid and self.reference.ready:
-                    self.reference.extend(
-                        dog_pts_world, boxes_world_dog, center_xy=T_world_from_base[:2, 3]
-                    )
+                if pose_valid and self.reference.ready and not getattr(self, "_extending_ref", False):
+                    cx, cy = float(T_world_from_base[0, 3]), float(T_world_from_base[1, 3])
+                    lx, ly = getattr(self.reference, "_last_extend_xy", (0.0, 0.0))
+                    if math.hypot(cx - lx, cy - ly) >= 2.8:
+                        self._extending_ref = True
+                        pts_copy = dog_pts_world.copy()
+                        boxes_copy = list(boxes_world_dog)
+
+                        def _bg_extend(p=pts_copy, b=boxes_copy, c=(cx, cy)):
+                            try:
+                                self.reference.extend(p, b, center_xy=c, max_points=32000)
+                            finally:
+                                self._extending_ref = False
+
+                        threading.Thread(target=_bg_extend, daemon=True).start()
                 if pose_valid and self.shared_map_enabled:
                     self.shared_map.ingest(
                         "dog", dog_pts_world, boxes_world_dog, T_world_from_base[:3, 3], t0

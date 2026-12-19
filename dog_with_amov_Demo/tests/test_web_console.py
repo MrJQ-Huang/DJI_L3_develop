@@ -282,6 +282,9 @@ def test_onboard_controls(monkeypatch, tmp_path):
                 cmd="set_config",
                 enabled=False,
                 map_stream=True,
+                rgb_stream=False,
+                stream_credits=2,
+                max_cloud_points=12000,
                 lidar_backend="pointpillars",
                 lidar_conf=0.42,
             )

@@ -41,10 +41,55 @@ class Output:
         self.cv = threading.Condition()
         self.pending = {}
         self.stopping = False
+        self.credits_limit = 0
+        self.next_points_seq = 0
+        self.sent_points_seq = 0
+        self.acked_points_seq = 0
+        self.last_ack_mono = time.monotonic()
 
-    def submit(self, channel, payload, key=None):
+    def alloc_points_seq(self):
         with self.cv:
-            self.pending[key if key is not None else channel] = (channel, payload)
+            self.next_points_seq += 1
+            return self.next_points_seq
+
+    def set_credits(self, limit):
+        with self.cv:
+            self.credits_limit = max(0, int(limit))
+            self.acked_points_seq = self.sent_points_seq
+            self.last_ack_mono = time.monotonic()
+            self.cv.notify_all()
+
+    def ack_points(self, seq):
+        with self.cv:
+            if seq > self.acked_points_seq:
+                self.acked_points_seq = seq
+            self.last_ack_mono = time.monotonic()
+            self.cv.notify_all()
+
+    def _points_allowed(self, now):
+        if self.credits_limit <= 0:
+            return True
+        if (self.sent_points_seq - self.acked_points_seq) < self.credits_limit:
+            return True
+        # Fail-safe release after 2.2s if an ACK was lost so stream never deadlocks
+        if now - self.last_ack_mono > 2.2:
+            self.acked_points_seq = self.sent_points_seq
+            self.last_ack_mono = now
+            return True
+        return False
+
+    def _has_sendable(self):
+        if self.stopping:
+            return True
+        if not self.pending:
+            return False
+        if any(k != POINTS for k in self.pending):
+            return True
+        return self._points_allowed(time.monotonic())
+
+    def submit(self, channel, payload, key=None, points_seq=None):
+        with self.cv:
+            self.pending[key if key is not None else channel] = (channel, payload, points_seq)
             self.cv.notify()
 
     def status(self, name, state, **data):
@@ -54,12 +99,22 @@ class Output:
         try:
             while True:
                 with self.cv:
-                    self.cv.wait_for(lambda: self.pending or self.stopping, timeout=1)
+                    self.cv.wait_for(self._has_sendable, timeout=0.25)
                     if self.stopping:
                         return
-                    messages = list(self.pending.values())
-                    self.pending.clear()
-                for channel, payload in messages or [(0, b'')]:
+                    now = time.monotonic()
+                    allow_pts = self._points_allowed(now)
+                    messages = []
+                    for k in list(self.pending.keys()):
+                        if k == POINTS and not allow_pts:
+                            continue
+                        ch, payload, pseq = self.pending.pop(k)
+                        if ch == POINTS and pseq is not None:
+                            self.sent_points_seq = max(self.sent_points_seq, pseq)
+                        messages.append((ch, payload))
+                if not messages:
+                    continue
+                for channel, payload in messages:
                     self.stream.write(encode(channel, payload))
                 self.stream.flush()
         except (BrokenPipeError, OSError, ValueError) as error:
@@ -210,6 +265,8 @@ class Perception:
         self.cloud.attitude.push(stamp_seconds(frame.header), time.monotonic(), acc, gyro)
 
     def color_frame(self, frame, receipt, received_ns, model, settings, output):
+        if not settings.rgb_stream and model is None:
+            return dict(detections=0, inference_ms=0.0, encode_ms=0.0)
         image = bgr_image(frame)
         start = time.monotonic()
         boxes = model.detect(image, settings.rgb_conf) if model else []
@@ -217,6 +274,8 @@ class Perception:
         stamp = stamp_seconds(frame.header)
         with self.camera_lock:
             self.rgb_frames.append((stamp, receipt, boxes))
+        if not settings.rgb_stream:
+            return dict(detections=len(boxes), inference_ms=(inferred - start) * 1000, encode_ms=0.0)
         ok, jpeg = cv2.imencode('.jpg', image, [cv2.IMWRITE_JPEG_QUALITY, 80])
         if not ok:
             raise RuntimeError('Could not encode RealSense RGB')
@@ -288,22 +347,30 @@ class Perception:
                     tracks = self.lio.move_tracks(result, odometry, ground_transform)
                 else:
                     odom_meta = {'valid': False, 'reset_id': self.lio.reset_id, 'degenerated': False}
+        if settings.max_cloud_points is not None and len(view) > settings.max_cloud_points:
+            step = max(1, len(view) // settings.max_cloud_points)
+            view = view[::step][:settings.max_cloud_points]
+        view = np.ascontiguousarray(view, dtype='<f4')
+        if len(view):
+            view = view.copy()
+            view[:, :3] = np.rint(view[:, :3] * np.float32(256.0)) * np.float32(1.0 / 256.0)
         cloud = PointCloud2(header=raw.header, height=1, width=len(view), fields=POINT_FIELDS,
                             is_dense=True, point_step=16, row_step=len(view) * 16,
-                            data=array('B', view.astype('<f4', copy=False).tobytes()))
+                            data=array('B', view.tobytes()))
         cloud.header.frame_id = 'uav_ground_frame'
         point_stamp_ns = odometry.stamp if registration_cloud else raw.end_ns
         cloud.header.stamp.sec, cloud.header.stamp.nanosec = divmod(point_stamp_ns, SECOND)
+        pseq = output.alloc_points_seq()
         metadata = {
             'pose': reference.pose, 'tracks_3d': tracks, 'extrinsics': settings.extrinsics,
             'stamp_s': point_stamp_ns / SECOND, 'matched_rgb_s': nearest_rgb[0] if nearest_rgb else None,
             'aircraft_received_ns': reference.received_ns, 'sent_ns': time.time_ns(),
             'sweep_points': len(points.sweeps), 'input_points': raw.count,
-            'registration_cloud': registration_cloud,
+            'registration_cloud': registration_cloud, 'points_seq': pseq,
         }
         if odom_meta is not None:
             metadata['odom'] = odom_meta
-        output.submit(POINTS, pack_cloud(compress_cloud(cloud), metadata))
+        output.submit(POINTS, pack_cloud(compress_cloud(cloud), metadata), points_seq=pseq)
         return dict(detections=len(tracks), preprocess_ms=(prepared - start) * 1000,
                     encode_ms=(time.monotonic() - prepared) * 1000, extras={
                         'pose': reference.pose, 'sweeps': settings.sweeps, 'ceiling_z': settings.ceiling_z,
@@ -381,6 +448,9 @@ def command_server(node, output, workers, settings):
                 break
             if command in ('start', 'stop'):
                 fields['enabled'] = command == 'start'
+            elif command == 'ack':
+                output.ack_points(int(fields.get('seq', 0)))
+                continue
             elif command == 'ping':
                 output.status('clock', 'pong', token=fields['token'], aircraft_ns=time.time_ns())
                 continue
@@ -390,6 +460,7 @@ def command_server(node, output, workers, settings):
             if command == 'save_extrinsics' or ('extrinsics' in fields and command == 'set_config'):
                 save_extrinsics(updated.extrinsics)
             settings = updated
+            output.set_credits(settings.stream_credits)
             for worker in workers:
                 worker.configure(settings)
             output.status('config', 'saved' if command == 'save_extrinsics' else 'applied',
