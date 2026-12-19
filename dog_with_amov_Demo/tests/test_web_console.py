@@ -60,7 +60,8 @@ def test_script_sync(monkeypatch, tmp_path):
 
 
 def test_py38():
-    for p in list((ROOT / "web_console").glob("*.py")) + [ROOT / f for f in ssh.FILES + ssh.CORE_FILES]:
+    extra = [ROOT / "scripts/dataset_tool.py"]
+    for p in list((ROOT / "web_console").glob("*.py")) + [ROOT / f for f in ssh.FILES + ssh.CORE_FILES] + extra:
         ast.parse(p.read_text(encoding="utf8"), feature_version=8)
 
 
@@ -457,3 +458,82 @@ def test_anchor_and_hold_separation_and_adaptive_scale():
         assert eng.state == "LOCKED" and eng.opportunistic_updates == 1
     finally:
         eng.close()
+
+
+def test_synchronized_dataset_recorder_and_safe_pull(tmp_path):
+    import tarfile
+    from dog_perception.dataset_recorder import DogDatasetRecorder, pack_tbin_lz4, unpack_tbin_lz4
+
+    # 1) Control validation for set_dataset_record
+    assert validate_control(dict(cmd="set_dataset_record", active=True, tag="exp_01", save_images=True)) == dict(
+        cmd="set_dataset_record", active=True, tag="exp_01", save_images=True
+    )
+    with pytest.raises(ValueError):
+        validate_control(dict(cmd="set_dataset_record", active=True, tag="../escape"))
+
+    # 2) Lossless AGPC transposed float32 LZ4 roundtrip
+    pts5 = np.random.default_rng(7).normal(size=(256, 5)).astype(np.float32)
+    pts5[:, 4] = np.linspace(0.0, 0.098, 256, dtype=np.float32)
+    assert np.array_equal(unpack_tbin_lz4(pack_tbin_lz4(pts5)), pts5)
+    assert unpack_tbin_lz4(pack_tbin_lz4(np.empty((0, 5), dtype=np.float32))).shape == (0, 5)
+
+    # 3) Two-phase synchronized barrier (arm -> gated -> open_gate -> recording -> stop)
+    rec_root = tmp_path / "remote_dog"
+    rec = DogDatasetRecorder(base_dir=rec_root, min_free_gb=0.01)
+    sid = "20261219_183000_exp01"
+    st_arm = rec.arm(sid, save_images=False, calibration_info={"tf_static": {"base_link->lidar_link": {}}})
+    assert st_arm["state"] == "arming" and not st_arm["gate_open"]
+
+    # Gated calls before open_gate must NOT write frames
+    rec.record_lidar_frame(pts5, {"scan_end_ns": 100})
+    rec.record_imu(100, 100, (0, 0, 0, 1), (0.1, 0.2, 0.3), (0, 0, 9.8))
+
+    assert rec.open_gate({"start_wall_ns": 123456789, "start_mono_ns": 987654}, uav_rtt_ms=3.2)
+    rec.record_clock_pong(123456900, 987900, 123456850, 3.1)
+    rec.record_imu(200, 200, (0, 0, 0, 1), (0.01, -0.02, 0.03), (0.0, 0.1, 9.81))
+    rec.record_odom_sample("leg_odom", 210, 1.0, (1.0, 2.0, 0.48), (0, 0, 0, 1), (0.3, 0, 0), (0, 0, 0.05))
+    rec.record_lidar_frame(
+        pts5,
+        {
+            "scan_base_ns": 100_000_000,
+            "scan_end_ns": 200_000_000,
+            "pose_valid": True,
+            "online_dog_detection": {"enabled": True, "raw_boxes_base": [[2.0, 0.5, 0.8, 0.6, 0.6, 1.7, 0.0, 0.91]]},
+        },
+    )
+    st_done = rec.stop()
+    assert st_done["state"] == "idle" and st_done["frames"] == 1 and st_done["imu_count"] == 1
+
+    # Also build a matching uav_p450 folder and test tar stream extraction + .bin unpacking
+    uav_dir = tmp_path / "remote_uav" / sid / "uav_p450"
+    (uav_dir / "raw_clouds").mkdir(parents=True)
+    (uav_dir / "deskewed_clouds").mkdir(parents=True)
+    (uav_dir / "raw_clouds" / "000000.tbin.lz4").write_bytes(pack_tbin_lz4(pts5))
+    (uav_dir / "deskewed_clouds" / "000000.tbin.lz4").write_bytes(pack_tbin_lz4(pts5[:, :4]))
+
+    pull_dest = tmp_path / "pulled" / sid
+    for src_parent, sub in ((rec_root / sid, "dog_x30"), (uav_dir.parent, "uav_p450")):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tf:
+            tf.add(str(src_parent / sub), arcname=sub)
+        buf.seek(0)
+        assert ssh.safe_extract_tar_stream(buf, pull_dest) > 0
+
+    # Reject path traversal inside malicious tar streams
+    bad_buf = io.BytesIO()
+    with tarfile.open(fileobj=bad_buf, mode="w") as tf:
+        ti = tarfile.TarInfo(name="../evil.txt")
+        ti.size = 4
+        tf.addfile(ti, io.BytesIO(b"nope"))
+    bad_buf.seek(0)
+    with pytest.raises(ValueError):
+        ssh.safe_extract_tar_stream(bad_buf, pull_dest)
+
+    counts = ssh.unpack_session_clouds(pull_dest)
+    assert counts == {"dog_clouds": 1, "uav_raw_clouds": 1, "uav_deskewed_clouds": 1}
+    dog_xyzi = np.fromfile(str(pull_dest / "dog_x30/clouds_xyzi_bin/000000.bin"), dtype="<f4").reshape(-1, 4)
+    dog_xyzit = np.fromfile(str(pull_dest / "dog_x30/clouds_xyzit_bin/000000.bin"), dtype="<f4").reshape(-1, 5)
+    uav_desk = np.fromfile(str(pull_dest / "uav_p450/deskewed_clouds_xyzi_bin/000000.bin"), dtype="<f4").reshape(-1, 4)
+    assert np.array_equal(dog_xyzi, pts5[:, :4])
+    assert np.array_equal(dog_xyzit, pts5)
+    assert np.array_equal(uav_desk, pts5[:, :4])

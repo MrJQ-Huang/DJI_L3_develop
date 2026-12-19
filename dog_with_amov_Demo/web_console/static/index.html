@@ -89,6 +89,38 @@
             ><button id="clear_shared_map">清空共图</button><button id="clear_trails">清轨迹</button>
           </div>
         </section>
+        <section id="dsPanel">
+          <h3>双端同步采集 <b id="dsState">空闲</b></h3>
+          <div class="row">
+            <input id="ds_tag" aria-label="采集标签" value="exp01" placeholder="会话标签 (如 exp01)" />
+            <button id="ds_toggle" class="primary">开始双端同步采集</button>
+          </div>
+          <label>同步保存 5Hz 参考图像<input id="ds_images" type="checkbox" checked /></label>
+          <div class="metric"><span class="dog">X30 落盘</span><span id="dsDog">—</span></div>
+          <div class="metric"><span class="air">P450 落盘</span><span id="dsUav">—</span></div>
+          <div id="dsSessionHint" class="hint"></div>
+          <div class="subhead">离线无损数据拉取</div>
+          <div class="row">
+            <select id="ds_sessions" aria-label="远端采集会话">
+              <option value="">点击刷新读取双端会话…</option>
+            </select>
+            <button id="ds_refresh" type="button">刷新</button>
+          </div>
+          <div class="row">
+            <input
+              id="pull_dir"
+              aria-label="本地保存目标文件夹"
+              value="./datasets"
+              placeholder="本地目标文件夹 (默认 ./datasets)"
+            />
+            <button id="pick_dir" type="button">选择目录…</button>
+          </div>
+          <label>拉取后解包为标准 .bin 点云<input id="unpack_bin" type="checkbox" checked /></label>
+          <div class="row">
+            <button id="ds_pull" type="button">拉取选中会话到本地</button>
+          </div>
+          <div id="dsPullMsg" class="hint"></div>
+        </section>
         <section>
           <h3 class="dog">X30 · 机载识别 <small id="dogState"></small></h3>
           <label>开启识别<input id="dog_detect_enabled" type="checkbox" /></label>

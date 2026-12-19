@@ -19,6 +19,7 @@ from sensor_msgs.msg import CameraInfo, CompressedImage, Image, Imu, PointCloud2
 
 from bridge import SENSOR_QOS, bgr_image
 from centerpoint import CenterPointPerson
+from dataset_recorder import UavDatasetRecorder
 from fusion_tracker import (CrossModalFuser, GeometricClusterAssistor, Projection, Track3DManager,
                             load_extrinsics, save_extrinsics)
 from lio_bridge import (SECOND, LioBridge, RawScan, ScanReference, body_from_ground, inverse, stamp_ns,
@@ -249,43 +250,63 @@ class Perception:
         self.lidar_worker = None
         self.result_lock = threading.Lock()
         self.latest_result = None
+        self.latest_det_detail = None
+        self.recorder = UavDatasetRecorder()
+        self._last_rec_report = 0.0
+        self._rec_err_reported = False
 
     def camera_info(self, camera, output):
         with self.camera_lock:
             self.camera = camera
         output.submit(CAMERA_INFO, serialize_message(camera))
 
+    def on_odometry(self, msg):
+        if self.lio is None:
+            return
+        sample = self.lio.add_odometry(msg)
+        if sample is not None and self.recorder.active:
+            self.recorder.record_odometry(
+                sample.stamp, sample.reset_id, sample.position, sample.quaternion, sample.velocity
+            )
+
     def imu(self, frame):
         acceleration, angular = frame.linear_acceleration, frame.angular_velocity
-        acc = (acceleration.x, acceleration.y, acceleration.z)
-        gyro = (angular.x, angular.y, angular.z)
+        raw_acc = (acceleration.x, acceleration.y, acceleration.z)
+        raw_gyro = (angular.x, angular.y, angular.z)
+        if self.recorder.active:
+            self.recorder.record_imu(stamp_ns(frame.header), time.monotonic_ns(), raw_gyro, raw_acc)
+        acc, gyro = raw_acc, raw_gyro
         if self.lio is not None:
             lidar_from_body = self.lio.body_from_lidar[:3, :3].T
             acc, gyro = lidar_from_body @ acc, lidar_from_body @ gyro
         self.cloud.attitude.push(stamp_seconds(frame.header), time.monotonic(), acc, gyro)
 
     def color_frame(self, frame, receipt, received_ns, model, settings, output):
-        if not settings.rgb_stream and model is None:
+        want_record_rgb = self.recorder.wants_rgb_now(receipt)
+        if not settings.rgb_stream and model is None and not want_record_rgb:
             return dict(detections=0, inference_ms=0.0, encode_ms=0.0)
         image = bgr_image(frame)
         start = time.monotonic()
         boxes = model.detect(image, settings.rgb_conf) if model else []
         inferred = time.monotonic()
+        infer_ms = (inferred - start) * 1000
         stamp = stamp_seconds(frame.header)
         with self.camera_lock:
             self.rgb_frames.append((stamp, receipt, boxes))
+        if want_record_rgb:
+            self.recorder.record_rgb(image, stamp, receipt, boxes, infer_ms)
         if not settings.rgb_stream:
-            return dict(detections=len(boxes), inference_ms=(inferred - start) * 1000, encode_ms=0.0)
+            return dict(detections=len(boxes), inference_ms=infer_ms, encode_ms=0.0)
         ok, jpeg = cv2.imencode('.jpg', image, [cv2.IMWRITE_JPEG_QUALITY, 80])
         if not ok:
             raise RuntimeError('Could not encode RealSense RGB')
         compressed = CompressedImage(header=frame.header, format='jpeg', data=array('B', jpeg.tobytes()))
         output.submit(RGB, pack_rgb(serialize_message(compressed), {
             'boxes_2d': [list(box) + [-1] for box in boxes], 'stamp_s': stamp,
-            'inference_ms': round((inferred - start) * 1000, 2), 'aircraft_received_ns': received_ns,
+            'inference_ms': round(infer_ms, 2), 'aircraft_received_ns': received_ns,
             'sent_ns': time.time_ns(),
         }))
-        return dict(detections=len(boxes), inference_ms=(inferred - start) * 1000,
+        return dict(detections=len(boxes), inference_ms=infer_ms,
                     encode_ms=(time.monotonic() - inferred) * 1000)
 
     def prepare_frame(self, frame, receipt, received_ns, _, settings, output):
@@ -293,8 +314,11 @@ class Perception:
         if self.lio is not None:
             raw = RawScan.from_serialized(frame)
         else:
-            raw = RawScan(frame.header, lidar_xyzi(frame, normalize=False),
-                          frame.width * frame.height, stamp_ns(frame.header))
+            pts4 = lidar_xyzi(frame, normalize=False)
+            pts5 = np.zeros((len(pts4), 5), dtype=np.float32)
+            pts5[:, :4] = pts4
+            f_ns = stamp_ns(frame.header)
+            raw = RawScan(frame.header, pts4, frame.width * frame.height, f_ns, pts5, f_ns)
         stamp = raw.end_ns / SECOND
         points = self.cloud.process(raw.points, stamp, receipt, settings.sweeps, settings.ceiling_z)
         reference = ScanReference(raw.end_ns, receipt, received_ns, points.pose)
@@ -316,6 +340,7 @@ class Perception:
                 tracks = [self.reorient(track, delta) for track in tracks]
 
         view = points.single
+        full_deskewed = None
         registration_cloud = False
         odom_meta = None
         if settings.map_stream and self.lio is not None:
@@ -325,6 +350,8 @@ class Perception:
                 ground_transform = body_from_ground(self.lio.body_from_lidar, reference.pose)
                 view = lidar_xyzi(deskewed, normalize=False)
                 view[:, :3] = transform_points(inverse(ground_transform), view[:, :3])
+                if self.recorder.active:
+                    full_deskewed = view.copy()
                 if settings.map_ceiling_z is not None:
                     view = view[view[:, 2] <= settings.map_ceiling_z]
                 registration_cloud = True
@@ -340,6 +367,8 @@ class Perception:
                     view = np.asarray(raw.points, dtype=np.float32).copy()
                     view[:, :3] = view[:, :3] @ lvl.T
                     view[:, 2] += float(reference.pose['uav_height_m'])
+                    if self.recorder.active:
+                        full_deskewed = view.copy()
                     if settings.map_ceiling_z is not None:
                         view = view[view[:, 2] <= settings.map_ceiling_z]
                     odom_meta = self.lio.metadata(odometry, ground_transform, reference.pose['imu_valid'])
@@ -347,6 +376,42 @@ class Perception:
                     tracks = self.lio.move_tracks(result, odometry, ground_transform)
                 else:
                     odom_meta = {'valid': False, 'reset_id': self.lio.reset_id, 'degenerated': False}
+        elif self.recorder.active:
+            full_deskewed = points.single.copy()
+
+        point_stamp_ns = odometry.stamp if registration_cloud else raw.end_ns
+        if self.recorder.active:
+            self._rec_err_reported = False
+            with self.result_lock:
+                det_detail = dict(self.latest_det_detail) if (settings.enabled and self.latest_det_detail) else {}
+            online_det = {
+                'enabled': bool(settings.enabled),
+                'tracks_3d': tracks,
+                'matched_rgb_stamp_s': nearest_rgb[0] if nearest_rgb else None,
+                'yolo_boxes_2d': [list(b) for b in nearest_rgb[2]] if nearest_rgb else [],
+                **det_detail,
+            }
+            raw_5d = raw.points_5d if raw.points_5d is not None else raw.points
+            self.recorder.record_lidar_scan(
+                raw_5d,
+                full_deskewed,
+                raw.end_ns,
+                point_stamp_ns,
+                reference.pose,
+                odom_meta,
+                online_det,
+                raw_base_ns=raw.base_ns,
+            )
+            now_mono = time.monotonic()
+            if now_mono - self._last_rec_report >= 0.8:
+                self._last_rec_report = now_mono
+                st = self.recorder.status_dict()
+                output.status('recorder', st.pop('state'), **st)
+        elif self.recorder.last_error and not self._rec_err_reported:
+            self._rec_err_reported = True
+            st = self.recorder.status_dict()
+            output.status('recorder', st.pop('state'), **st)
+
         if settings.max_cloud_points is not None and len(view) > settings.max_cloud_points:
             step = max(1, len(view) // settings.max_cloud_points)
             view = view[::step][:settings.max_cloud_points]
@@ -358,7 +423,6 @@ class Perception:
                             is_dense=True, point_step=16, row_step=len(view) * 16,
                             data=array('B', view.tobytes()))
         cloud.header.frame_id = 'uav_ground_frame'
-        point_stamp_ns = odometry.stamp if registration_cloud else raw.end_ns
         cloud.header.stamp.sec, cloud.header.stamp.nanosec = divmod(point_stamp_ns, SECOND)
         pseq = output.alloc_points_seq()
         metadata = {
@@ -401,11 +465,13 @@ class Perception:
             self.tracker.tracks.clear()
             with self.result_lock:
                 self.latest_result = None
+                self.latest_det_detail = None
             return dict(detections=0, inference_ms=0., fusion_ms=0.)
 
         threshold = min(0.18, settings.lidar_conf)
         boxes = model.detect_ground(points.sweeps, threshold) if model else []
         inferred = time.monotonic()
+        infer_ms = (inferred - inference_start) * 1000
         geometry = self.geometry.detect(points.sweeps) if settings.geom_assist else []
         with self.camera_lock:
             camera = self.camera
@@ -417,9 +483,22 @@ class Perception:
                                       settings.lidar_conf, settings.rgb_conf, self.tracker.tracks)
         heading = points.pose['heading_rad']
         tracks = self.tracker.update(proposals, receipt, heading)
+        raw_boxes_list = [np.asarray(b, dtype=float).round(4).tolist() for b in boxes]
+        geom_boxes_list = [
+            {'box': np.asarray(g.box, dtype=float).round(4).tolist(), 'strict': bool(g.strict)}
+            for g in geometry
+        ]
         with self.result_lock:
             self.latest_result = (tracks, receipt, heading, settings.lidar_backend, reference)
-        return dict(detections=len(tracks), inference_ms=(inferred - inference_start) * 1000,
+            self.latest_det_detail = {
+                'lidar_backend': settings.lidar_backend,
+                'lidar_conf': float(settings.lidar_conf),
+                'raw_3d_boxes': raw_boxes_list,
+                'geom_clusters': geom_boxes_list,
+                'lidar_infer_ms': round(infer_ms, 2),
+                'ref_end_ns': int(reference.end_ns),
+            }
+        return dict(detections=len(tracks), inference_ms=infer_ms,
                     fusion_ms=(time.monotonic() - inferred) * 1000,
                     queue_ms=(inference_start - receipt) * 1000)
 
@@ -430,7 +509,7 @@ def make_lidar(name):
     return CenterPointPerson() if name == 'centerpoint' else PointPillarsPerson()
 
 
-def command_server(node, output, workers, settings):
+def command_server(node, output, workers, settings, perception=None):
     for line in sys.stdin:
         try:
             action = line.strip()
@@ -453,6 +532,32 @@ def command_server(node, output, workers, settings):
                 continue
             elif command == 'ping':
                 output.status('clock', 'pong', token=fields['token'], aircraft_ns=time.time_ns())
+                continue
+            elif command == 'set_record':
+                try:
+                    if perception is None:
+                        raise ValueError('Recorder unavailable')
+                    if fields.get('active'):
+                        with perception.camera_lock:
+                            cam_info = perception.camera
+                        calib_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'calib')
+                        st = perception.recorder.start(
+                            str(fields.get('session_id', '')),
+                            save_images=bool(fields.get('save_images', True)),
+                            calib_dir=calib_dir,
+                            camera_info=cam_info,
+                            extrinsics=settings.extrinsics,
+                        )
+                    else:
+                        st = perception.recorder.stop()
+                    output.status('recorder', st.pop('state'), **st)
+                except Exception as rec_err:
+                    output.status(
+                        'recorder',
+                        'error',
+                        session_id=str(fields.get('session_id', '')),
+                        error=str(rec_err)[:240],
+                    )
                 continue
             elif command not in ('set_config', 'save_extrinsics'):
                 raise ValueError(f'Unknown command: {command}')
@@ -492,7 +597,7 @@ def main():
 
         node.create_subscription(LivoxCustomMsg, '/livox/lidar', cloud.submit, SENSOR_QOS, raw=True)
         node.create_subscription(PointCloud2, '/cloud_registered_body', perception.lio.add_cloud, SENSOR_QOS)
-        node.create_subscription(Odometry, '/Odometry', perception.lio.add_odometry, SENSOR_QOS)
+        node.create_subscription(Odometry, '/Odometry', perception.on_odometry, SENSOR_QOS)
     else:
         node.create_subscription(PointCloud2, '/p450_capture/lidar', cloud.submit, SENSOR_QOS)
     node.create_subscription(Image, '/p450_capture/d435i/color/image_raw', rgb.submit, SENSOR_QOS)
@@ -502,13 +607,21 @@ def main():
     writer = threading.Thread(target=output.send, daemon=True)
     writer.start()
     output.status('session', 'connected', version=VERSION, protocol_minor=PROTOCOL_MINOR,
-                  capabilities=['lio', 'registration_cloud'] if with_lio else [], settings=asdict(settings))
-    threading.Thread(target=command_server, args=(node, output, (rgb, lidar, cloud), settings), daemon=True).start()
+                  capabilities=['lio', 'registration_cloud', 'dataset_recorder'] if with_lio else ['dataset_recorder'],
+                  settings=asdict(settings))
+    rec_st = perception.recorder.status_dict()
+    output.status('recorder', rec_st.pop('state'), **rec_st)
+    threading.Thread(
+        target=command_server,
+        args=(node, output, (rgb, lidar, cloud), settings, perception),
+        daemon=True,
+    ).start()
     try:
         executor.spin()
     except (ExternalShutdownException, KeyboardInterrupt):
         pass
     finally:
+        perception.recorder.stop()
         for worker in (cloud, lidar, rgb):
             worker.close()
         output.close()

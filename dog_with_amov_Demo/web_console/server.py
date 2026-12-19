@@ -22,6 +22,8 @@ class Console:
         self.message = ""
         self.proc = self.source = self.demo = None
         self.busy = asyncio.Lock()
+        self.pull_task = None
+        self.pull_status = dict(state="idle", session_id="", output_dir="", message="", bytes=0)
 
     def status(self):
         return dict(
@@ -30,6 +32,7 @@ class Console:
             win_to_x30_tcp_ms=self.tcp,
             message=self.message,
             clients=len(self.clients),
+            pull_status=self.pull_status,
         )
 
     def publish(self, d, u, m):
@@ -118,9 +121,83 @@ class Console:
         self.demo = Demo() if mode == "demo" else None
         self.source = asyncio.create_task(self.simulate() if self.demo else self.live())
 
+    async def _run_pull(self, host, user, session_id, target_dir, unpack_bin):
+        def _on_prog(label, nbytes):
+            mb = nbytes / (1024 * 1024)
+            self.pull_status = dict(
+                state="running",
+                session_id=session_id,
+                output_dir="",
+                message="正在拉取 %s (%.1f MB)…" % (label, mb),
+                bytes=int(nbytes),
+            )
+
+        try:
+            res = await worker(
+                ssh.pull_dataset_session,
+                host,
+                user,
+                session_id,
+                target_dir,
+                unpack_bin,
+                "amov-uav",
+                _on_prog,
+            )
+            tot_mb = (res["dog_bytes"] + res["uav_bytes"]) / (1024 * 1024)
+            warn = (" · 注意: " + "; ".join(res["warnings"])) if res.get("warnings") else ""
+            self.pull_status = dict(
+                state="done",
+                session_id=session_id,
+                output_dir=res["output_dir"],
+                message="拉取完成 (%.1f MB) -> %s%s" % (tot_mb, res["output_dir"], warn),
+                bytes=int(res["dog_bytes"] + res["uav_bytes"]),
+            )
+        except Exception as exc:
+            self.pull_status = dict(
+                state="error",
+                session_id=session_id,
+                output_dir="",
+                message="拉取失败: " + str(exc)[:240],
+                bytes=0,
+            )
+
     async def control(self, obj):
         cmd = obj.get("cmd")
         try:
+            if cmd == "pick_local_dir":
+                chosen = await worker(ssh.pick_local_folder, str(obj.get("initial_dir") or ""))
+                return dict(type="ok", cmd=cmd, path=chosen)
+            if cmd == "list_datasets":
+                if self.mode == "demo" and self.demo is not None:
+                    return dict(type="ok", cmd=cmd, sessions=list(self.demo.sim_sessions))
+                host = str(ipaddress.IPv4Address(obj.get("host", self.host)))
+                user = obj.get("user", self.user)
+                ssh.ssh(host, user)
+                sessions = await worker(ssh.list_remote_datasets, host, user)
+                return dict(type="ok", cmd=cmd, sessions=sessions)
+            if cmd == "pull_dataset":
+                if self.pull_status.get("state") == "running":
+                    raise RuntimeError("已有数据集正在拉取中，请稍候")
+                sid = str(obj.get("session_id") or "").strip()
+                if not ssh.SAFE_SESSION_RE.fullmatch(sid):
+                    raise ValueError("请先选择有效的远端采集会话")
+                if self.mode == "demo" and self.tcp is None:
+                    raise RuntimeError("当前为离线仿真模式，连接实机后可拉取真实无损数据")
+                host = str(ipaddress.IPv4Address(obj.get("host", self.host)))
+                user = obj.get("user", self.user)
+                ssh.ssh(host, user)
+                target_dir = str(obj.get("target_dir") or "").strip()
+                unpack_bin = bool(obj.get("unpack_bin", True))
+                self.pull_status = dict(
+                    state="running",
+                    session_id=sid,
+                    output_dir="",
+                    message="正在建立双端 SSH 归档拉取通道…",
+                    bytes=0,
+                )
+                self.pull_task = asyncio.create_task(self._run_pull(host, user, sid, target_dir, unpack_bin))
+                return dict(type="ok", cmd=cmd, session_id=sid)
+
             if self.busy.locked():
                 raise RuntimeError("正在切换或配对")
             async with self.busy:

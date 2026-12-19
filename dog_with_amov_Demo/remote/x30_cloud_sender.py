@@ -32,11 +32,14 @@ FLOAT32_DATATYPE = 7
 FLOAT64_DATATYPE = 8
 
 
-def extract_xyzi_and_end_ns(msg: PointCloud2):
-    """Zero-copy strided extraction of finite little-endian XYZI points and scan_end_ns."""
+def extract_xyzit_and_end_ns(msg: PointCloud2):
+    """Zero-copy strided extraction of finite little-endian (N, 5) [x, y, z, intensity, offset_time_s],
+    plus (scan_base_ns, scan_end_ns). Preserves per-point relative timestamps for offline LIO deskewing.
+    """
+    header_ns = int(msg.header.stamp.to_nsec())
     n_total = int(msg.width) * int(msg.height)
     if n_total <= 0 or not msg.data:
-        return np.empty((0, 4), dtype=np.float32), int(msg.header.stamp.to_nsec())
+        return np.empty((0, 5), dtype=np.float32), header_ns, header_ns
 
     field_map = {f.name: f for f in msg.fields}
     for req in ("x", "y", "z"):
@@ -75,21 +78,36 @@ def extract_xyzi_and_end_ns(msg: PointCloud2):
     xyzi = np.column_stack((x, y, z, inten)).astype(np.float32, copy=False)
 
     finite_mask = np.isfinite(xyzi).all(axis=1)
-    xyzi = np.ascontiguousarray(xyzi[finite_mask], dtype=np.float32)
+    xyzi_valid = xyzi[finite_mask]
+    n_valid = len(xyzi_valid)
+    xyzit = np.empty((n_valid, 5), dtype=np.float32)
+    xyzit[:, :4] = xyzi_valid
+    xyzit[:, 4] = 0.0
 
-    header_ns = int(msg.header.stamp.to_nsec())
+    scan_base_ns = header_ns
     scan_end_ns = header_ns
-    if has_ts and len(arr) > 0:
-        valid_ts = arr["timestamp"][finite_mask]
-        if len(valid_ts) > 0:
-            max_ts = float(np.max(valid_ts))
-            if np.isfinite(max_ts) and max_ts > 0:
-                # Livox MID-360 point timestamp in msg_MID360 is milliseconds (timestamp / 1000 == seconds)
-                candidate_ns = int(round(max_ts * 1e6))
-                if header_ns == 0 or abs(candidate_ns - header_ns) < int(2e9):
-                    scan_end_ns = candidate_ns
+    if has_ts and n_valid > 0:
+        valid_ts = np.asarray(arr["timestamp"][finite_mask], dtype=np.float64)
+        ts_ok = np.isfinite(valid_ts) & (valid_ts > 0.0)
+        if np.any(ts_ok):
+            min_ts = float(np.min(valid_ts[ts_ok]))
+            max_ts = float(np.max(valid_ts[ts_ok]))
+            # Livox MID-360 point timestamp in msg_MID360 is milliseconds (timestamp / 1000 == seconds)
+            cand_base_ns = int(round(min_ts * 1e6))
+            cand_end_ns = int(round(max_ts * 1e6))
+            if header_ns == 0 or abs(cand_end_ns - header_ns) < int(2e9):
+                scan_base_ns = cand_base_ns
+                scan_end_ns = cand_end_ns
+            rel_s = np.where(ts_ok, (valid_ts - min_ts) * 1e-3, 0.0)
+            xyzit[:, 4] = np.clip(rel_s, 0.0, 2.0).astype(np.float32)
 
-    return xyzi, scan_end_ns
+    return xyzit, scan_base_ns, scan_end_ns
+
+
+def extract_xyzi_and_end_ns(msg: PointCloud2):
+    """Zero-copy strided extraction of finite little-endian XYZI points and scan_end_ns."""
+    xyzit, _, scan_end_ns = extract_xyzit_and_end_ns(msg)
+    return np.ascontiguousarray(xyzit[:, :4], dtype=np.float32), scan_end_ns
 
 
 class CloudSender:

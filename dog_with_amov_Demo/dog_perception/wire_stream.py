@@ -1,9 +1,12 @@
 """Pure-Python X30E binary framing and transposed-LZ4 point cloud codec (Python 3.8+)."""
 
 import json
+import re
 import struct
 import lz4.frame
 import numpy as np
+
+SAFE_RECORD_TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$")
 
 MAGIC = b"X30E"
 CH_HEARTBEAT = 0
@@ -155,6 +158,7 @@ def validate_control(obj):
         "coarse": dict(x=(-100, 100), y=(-100, 100), yaw_deg=(-360, 360), force=bool),
         "set_anchor_lock": dict(frozen=bool),
         "set_shared_map": dict(enabled=bool),
+        "set_dataset_record": dict(active=bool, tag="record_tag", save_images=bool),
         "clear_shared_map": {},
         "clear_trails": {},
         "reconnect_uav": {},
@@ -172,6 +176,8 @@ def validate_control(obj):
             value = str(value)
         if rule is bool:
             valid = type(value) is bool
+        elif rule == "record_tag":
+            valid = isinstance(value, str) and (value == "" or bool(SAFE_RECORD_TAG_RE.fullmatch(value)))
         elif not rule:
             valid = False
         elif isinstance(rule[0], str):

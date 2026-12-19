@@ -140,6 +140,52 @@ button:hover,
   color: #071e20;
   font-weight: 700;
 }
+.danger {
+  background: #ff5f56;
+  border-color: #ff7b72;
+  color: #1e0707;
+  font-weight: 700;
+}
+.danger:hover {
+  background: #ff7b72;
+  border-color: #ffa198;
+  color: #1e0707;
+}
+b.rec {
+  background: #4b1d24;
+  color: #ff8b85;
+}
+b.err {
+  background: #4a3016;
+  color: #ffc278;
+}
+.subhead {
+  margin-top: 11px;
+  padding-top: 9px;
+  border-top: 1px dashed var(--line);
+  font-size: 12px;
+  font-weight: 600;
+  color: #b7c8d8;
+}
+.hint {
+  margin-top: 5px;
+  font-size: 11px;
+  color: var(--muted);
+  word-break: break-all;
+}
+#ds_tag {
+  width: 96px;
+  flex: 0 0 96px;
+}
+#ds_sessions,
+#pull_dir {
+  flex: 1 1 auto;
+  width: 0;
+}
+#ds_refresh,
+#pick_dir {
+  flex: 0 0 auto;
+}
 .row {
   margin-top: 9px;
   gap: 6px;

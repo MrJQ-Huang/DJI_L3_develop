@@ -249,6 +249,62 @@ const budgets = [
   [8000, 5000],
   [0, 0],
 ];
+let dsActive = false,
+  prevDsActive = false,
+  lastRecErr = "",
+  preferredSession = "";
+const savedPullDir = localStorage.getItem("ag_pull_dir");
+if (savedPullDir) $("pull_dir").value = savedPullDir;
+function refreshDatasets(preferId = "") {
+  if (preferId) preferredSession = preferId;
+  send("list_datasets", { host: $("host").value, user: $("user").value });
+}
+function renderDatasetPanel(m) {
+  const dr = m.dataset_recorder || {},
+    s = m.console || {};
+  dsActive = Boolean(dr.active);
+  const stMap = { idle: "空闲", arming: "同步握手中…", recording: "● 同步采集中", error: "异常" };
+  text(
+    "dsState",
+    dr.state === "recording" && dr.handshake_ms
+      ? "● 采集中 (" + fmt(dr.handshake_ms, 1, "ms") + ")"
+      : stMap[dr.state] || "空闲",
+  );
+  $("dsState").className = dr.state === "recording" ? "rec" : dr.state === "error" ? "err" : "";
+  $("ds_toggle").textContent = dsActive ? "停止双端采集" : "开始双端同步采集";
+  $("ds_toggle").classList.toggle("danger", dsActive);
+  $("ds_toggle").classList.toggle("primary", !dsActive);
+  $("ds_tag").disabled = dsActive;
+  $("ds_images").disabled = dsActive;
+  const dRec = dr.dog || {},
+    uRec = dr.uav || {};
+  text(
+    "dsDog",
+    (dRec.frames ?? 0) +
+      " 帧 · " +
+      fmt((dRec.bytes ?? 0) / 1048576, 1, " MB") +
+      (dRec.free_gb != null ? " (余 " + fmt(dRec.free_gb, 0, "G") + ")" : ""),
+  );
+  text(
+    "dsUav",
+    uRec.state === "offline"
+      ? "未连接"
+      : (uRec.frames ?? 0) +
+          " 帧 · " +
+          fmt((uRec.bytes ?? 0) / 1048576, 1, " MB") +
+          (uRec.free_gb != null ? " (余 " + fmt(uRec.free_gb, 0, "G") + ")" : ""),
+  );
+  text("dsSessionHint", dr.error ? "⚠ " + dr.error : dr.session_id ? "最近会话: " + dr.session_id : "");
+  if (dr.error && dr.state === "error" && lastRecErr !== dr.error) {
+    lastRecErr = dr.error;
+    toast(dr.error);
+  } else if (!dr.error) lastRecErr = "";
+  if (prevDsActive && !dsActive && dr.session_id) refreshDatasets(dr.session_id);
+  prevDsActive = dsActive;
+  const ps = s.pull_status || {};
+  text("dsPullMsg", ps.message || "");
+  $("ds_pull").disabled = ps.state === "running";
+}
 function ui(m) {
   const c = m.active_config,
     t = m.telemetry,
@@ -307,6 +363,7 @@ function ui(m) {
   budgets.forEach(([d, u], i) =>
     $("budget").children[i].classList.toggle("on", c.dog_max_points === d && c.uav_max_points === u),
   );
+  renderDatasetPanel(m);
   const rows = [
     ["01　本站 ↔ X30"],
     [
@@ -410,7 +467,45 @@ function connect() {
     else if (r.cmd === "setup_ssh_key") toast("SSH 配对成功");
     else if (r.cmd === "sync_remote_scripts") toast("狗端全量模块已同步");
     else if (r.cmd === "sync_uav_scripts") toast("无人机机载模块已同步");
+    else if (r.cmd === "list_datasets") {
+      const sel = $("ds_sessions"),
+        rows = r.sessions || [],
+        keep = preferredSession || sel.value;
+      preferredSession = "";
+      sel.innerHTML = "";
+      if (!rows.length) {
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = "暂无远端采集会话";
+        sel.append(opt);
+      } else {
+        for (const it of rows) {
+          const opt = document.createElement("option");
+          opt.value = it.session_id;
+          opt.textContent =
+            it.session_id +
+            " (" +
+            it.dog_frames +
+            "/" +
+            it.uav_frames +
+            "帧 · " +
+            fmt(it.total_mb, 1, "MB") +
+            ")";
+          if (it.session_id === keep) opt.selected = true;
+          sel.append(opt);
+        }
+      }
+    } else if (r.cmd === "pick_local_dir") {
+      if (r.path) {
+        $("pull_dir").value = r.path;
+        localStorage.setItem("ag_pull_dir", r.path);
+        toast("已选择保存目录: " + r.path);
+      }
+    } else if (r.cmd === "pull_dataset") {
+      toast("开始拉取会话 " + r.session_id + " …");
+    }
   };
+  socket.onopen = () => refreshDatasets();
 }
 connect();
 setInterval(async () => {
@@ -498,4 +593,35 @@ for (const id of ["realign", "clear_trails", "clear_shared_map", "reconnect_uav"
 $("coarse").onclick = () => {
   if (confirm("确认机头同向、无人机位于前方 1 m？强制快锁会覆盖当前配准。"))
     send("coarse", { x: 1, y: 0, yaw_deg: 0, force: true });
+};
+$("ds_toggle").onclick = () => {
+  if (dsActive) {
+    send("set_dataset_record", { active: false });
+  } else {
+    const tag = $("ds_tag").value.trim() || "capture";
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/.test(tag)) {
+      toast("会话标签仅限字母、数字、下划线或短横线");
+      return;
+    }
+    send("set_dataset_record", { active: true, tag, save_images: $("ds_images").checked });
+  }
+};
+$("ds_refresh").onclick = () => refreshDatasets();
+$("pull_dir").onchange = () => localStorage.setItem("ag_pull_dir", $("pull_dir").value.trim());
+$("pick_dir").onclick = () => send("pick_local_dir", { initial_dir: $("pull_dir").value.trim() });
+$("ds_pull").onclick = () => {
+  const sid = $("ds_sessions").value;
+  if (!sid) {
+    toast("请先刷新并选择一个采集会话");
+    return;
+  }
+  const dir = $("pull_dir").value.trim();
+  if (dir) localStorage.setItem("ag_pull_dir", dir);
+  send("pull_dataset", {
+    host: $("host").value,
+    user: $("user").value,
+    session_id: sid,
+    target_dir: dir,
+    unpack_bin: $("unpack_bin").checked,
+  });
 };

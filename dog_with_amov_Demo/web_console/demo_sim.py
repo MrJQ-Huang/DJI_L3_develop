@@ -42,6 +42,14 @@ class Demo:
         self.lock = self.connect = self.loading = 0
         self.retries = self.seq = self.recorded = 0
         self.map_voxels = [4200, 2600]
+        self.ds_state = "idle"
+        self.ds_arm_until = 0.0
+        self.ds_session_id = ""
+        self.ds_save_images = True
+        self.ds_dog_frames = 0
+        self.ds_uav_frames = 0
+        self.ds_error = ""
+        self.sim_sessions = []
         self.reset()
         self.rng = r = np.random.default_rng(31)
         ground = r.uniform([-15, -11, 0], [15, 11, 0.01], (28000, 3))
@@ -103,6 +111,38 @@ class Demo:
             c["shared_map_enabled"] = o.get("enabled", True)
         if cmd == "clear_shared_map":
             self.map_voxels = [0, 0]
+        if cmd == "set_dataset_record":
+            if o.get("active"):
+                if not (c["uav_link_enabled"] and now >= self.connect):
+                    self.ds_state = "error"
+                    self.ds_error = "无人机未连接，无法开启双端同步采集"
+                else:
+                    tag = o.get("tag") or "capture"
+                    self.ds_session_id = time.strftime("%Y%m%d_%H%M%S") + "_" + tag
+                    self.ds_save_images = o.get("save_images", True)
+                    self.ds_dog_frames = 0
+                    self.ds_uav_frames = 0
+                    self.ds_error = ""
+                    self.ds_state = "arming"
+                    self.ds_arm_until = now + 0.16
+            else:
+                if self.ds_state in ("arming", "recording") and self.ds_session_id:
+                    d_mb = round(self.ds_dog_frames * 0.28, 2)
+                    u_mb = round(self.ds_uav_frames * 0.24, 2)
+                    self.sim_sessions.insert(
+                        0,
+                        dict(
+                            session_id=self.ds_session_id,
+                            has_dog=True,
+                            has_uav=True,
+                            dog_frames=self.ds_dog_frames,
+                            uav_frames=self.ds_uav_frames,
+                            dog_mb=d_mb,
+                            uav_mb=u_mb,
+                            total_mb=round(d_mb + u_mb, 2),
+                        ),
+                    )
+                self.ds_state = "idle"
 
     def cloud(self, points, n):
         return points[self.rng.integers(0, len(points), n)] + self.rng.normal(0, 0.014, (n, 3))
@@ -170,6 +210,12 @@ class Demo:
         pts = np.vstack(clouds)
         if c["record_enabled"]:
             self.recorded += 1
+        if self.ds_state == "arming" and now >= self.ds_arm_until:
+            self.ds_state = "recording"
+        if self.ds_state == "recording":
+            self.ds_dog_frames += 1
+            if link:
+                self.ds_uav_frames += 1
         ms = (58 if c["uav_lidar_model"] == "pointpillars" else 119) if active else None
         tele = dict(
             cpu_temp_c=72 + sin(t),
@@ -234,6 +280,28 @@ class Demo:
             shared_map_voxels=dict(dog=self.map_voxels[0], uav=self.map_voxels[1]),
             uav_submap_frames=16 if aligned else 0,
             sim_recorded_frames=self.recorded,
+            dataset_recorder=dict(
+                state=self.ds_state,
+                active=self.ds_state in ("arming", "recording"),
+                session_id=self.ds_session_id,
+                save_images=self.ds_save_images,
+                handshake_ms=4.8 if self.ds_state == "recording" else 0.0,
+                error=self.ds_error,
+                dog=dict(
+                    state=self.ds_state,
+                    frames=self.ds_dog_frames,
+                    bytes=int(self.ds_dog_frames * 290_000),
+                    free_gb=178.0,
+                    error=self.ds_error,
+                ),
+                uav=dict(
+                    state="recording" if self.ds_state == "recording" else ("offline" if not link else "idle"),
+                    frames=self.ds_uav_frames,
+                    bytes=int(self.ds_uav_frames * 250_000),
+                    free_gb=174.0,
+                    error="",
+                ),
+            ),
         )
         return (
             self.cloud(pts, c["dog_max_points"]),

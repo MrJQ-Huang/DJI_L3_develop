@@ -52,6 +52,8 @@ class RawScan:
     points: np.ndarray
     count: int
     end_ns: int
+    points_5d: object = None
+    base_ns: int = 0
 
     @classmethod
     def from_serialized(cls, message):
@@ -70,18 +72,22 @@ class RawScan:
         point_start = timebase_start + 20
         if point_num != count or (count and point_start + 20 * count - 1 > len(message)):
             raise ValueError('Truncated or inconsistent Livox point sequence')
+        base_ns = int(timebase or stamp_ns(header))
         if not count:
-            return cls(header, np.empty((0, 4), dtype=np.float32), count, timebase or stamp_ns(header))
+            return cls(header, np.empty((0, 4), dtype=np.float32), count, base_ns,
+                       np.empty((0, 5), dtype=np.float32), base_ns)
         dtype = np.dtype({'names': ('offset_time', 'x', 'y', 'z', 'reflectivity'),
                           'formats': (byte_order + 'u4', byte_order + 'f4', byte_order + 'f4',
                                       byte_order + 'f4', 'u1'),
                           'offsets': (0, 4, 8, 12, 16), 'itemsize': 17})
         packed = np.ndarray((count,), dtype=dtype, buffer=message, offset=point_start, strides=(20,))
-        data = np.empty((count, 4), dtype=np.float32)
+        data5 = np.empty((count, 5), dtype=np.float32)
         for index, name in enumerate(('x', 'y', 'z', 'reflectivity')):
-            data[:, index] = packed[name]
-        return cls(header, data[np.isfinite(data).all(axis=1)], count,
-                   (timebase or stamp_ns(header)) + int(packed['offset_time'].max()))
+            data5[:, index] = packed[name]
+        data5[:, 4] = packed['offset_time'] * np.float32(1e-9)
+        valid5 = data5[np.isfinite(data5[:, :4]).all(axis=1)]
+        return cls(header, valid5[:, :4], count,
+                   base_ns + int(packed['offset_time'].max()), valid5, base_ns)
 
 
 @dataclass(frozen=True)
@@ -151,7 +157,9 @@ class LioBridge:
                     self.last_cloud_ns = -1
                 else:
                     velocity = delta / dt
-            self.odometry.append(Odometry(stamp, position, quaternion / norm, velocity, self.reset_id))
+            sample = Odometry(stamp, position, quaternion / norm, velocity, self.reset_id)
+            self.odometry.append(sample)
+            return sample
 
     @staticmethod
     def interpolate(samples, stamp):

@@ -26,7 +26,8 @@ python -m pip install -r requirements-win.txt
 3. 实机首次使用前请在可信网络核对主机身份，可先用 `ssh ysc@192.168.1.106` 确认指纹。控制台使用 OpenSSH 的 accept-new 策略，自动信任新主机，拒绝已知密钥变更。点击“配置免密 SSH”，输入 IP、用户和密码，或执行 `python scripts/setup_x30_ssh.py`。程序使用 `ssh-keygen` 创建专用无口令密钥 `~/.ssh/id_ed25519_x30`，保留已有密钥，向远端追加公钥并做免密校验。密码通过本机 WebSocket 和一次性 SSH_ASKPASS 子进程环境传递。Windows 配对需要允许 PowerShell Add-Type，已有免密配置可跳过配对。请保护好本机私钥。
 4. 每次实机连接会先在 `/home/ysc/dog_with_amov_bridge/` 原子校验并同步全套狗端核心模块（`remote/*.py`、`dog_perception/*.py`、`air_ground_core/*.py`），自动清理残留旧会话后拉起联合感知进程。网页右栏提供 **“同步狗端”** 与 **“同步机载”**（经狗端跳板原子更新无人机 `/home/amov/MrJQ_develop/p450_perception/` 核心模块），也可在命令行运行 `python scripts/sync_onboard.py --target all --run-uav-tests` 一键完成双端同步与机载单元测试验收。
 5. **单次配准锚定保持与分离共图（Anchor-and-Hold）**：同场完成首次全局配准（`LOCKED`）或“同向快锁”后，变换矩阵自动持久锚定。当机器狗与无人机向不同区域机动分离（零视场重叠）或遇到无线瞬时抖动时，系统自动切入 **`ANCHORED · 分离保持`** 状态，依托机载 `FAST-LIO` 与狗端 SLAM 独立低漂移里程计持续输出无人机点云与位姿（绝不闪烁清零），并在 `SharedExplorationMap`（`0.28 m` 体素）中实时拼合双机各自探索过的三维共享地图；双机重逢进入高可观重叠区时自动执行带防跳变护栏的机会式回环精修。右栏支持随时勾选 **“冻结当前锚定”**、**“分离累积共图”** 或点击 **“清空共图”**。`AGW1` 下行支持自适应坐标量化比例尺（`±64 m` 内 `2 mm` 精度，超远距分离自动扩展至 `±320 m` 无截断）。
-6. 浏览器关闭后后台继续运行。切换仿真可断开实机，终端 Ctrl+C 停止服务。默认仅回环访问。显式使用 `--host 0.0.0.0` 时远程浏览器仅允许观察，HTTP 无加密或登录验证，请仅在受信任局域网使用。本机管理请打开 127.0.0.1 地址。
+6. **双端同步无损数据采集与自定义目录拉取**：网页右栏 **“双端同步采集”** 面板采用两阶段同步启动屏障（X30 预备落盘 → 无线握手触发 P450 开启录制 → 收到机载确认后毫秒级同步开闸），确保双机在同一 `session_id` 下严格同步采集并直接写入各自机载 NVMe SSD（采集期间零额外无线带宽占用，且保留 15 GiB 剩余空间安全保护）。采集完成后，可在面板点击 **“刷新”** 选择会话，点击 **“选择目录…”**（或手动输入任意本地保存路径，默认 `./datasets`）一键拉取双端数据并可选自动解包为标准 `float32 .bin` 点云。
+7. 浏览器关闭后后台继续运行。切换仿真可断开实机，终端 Ctrl+C 停止服务。默认仅回环访问。显式使用 `--host 0.0.0.0` 时远程浏览器仅允许观察，HTTP 无加密或登录验证，请仅在受信任局域网使用。本机管理请打开 127.0.0.1 地址。
 
 ### Linux 启动与开发检查
 
@@ -87,3 +88,35 @@ python3 -m pytest -q tests/test_web_console.py
 ```bash
 python3 scripts/export_onboard_models.py --out-dir models
 ```
+
+## 4. 双端同步无损数据集规范与命令行拉取
+
+采集数据面向**双端离线 SLAM / 跨视角配准**与**三维点云目标检测离线训练及在线模型对照评测**设计（不依赖 RTK）：
+
+| 平台与机载路径 | 文件 / 目录 | 内容与格式说明 |
+| --- | --- | --- |
+| **机器狗 X30**<br>`/home/ysc/dog_with_amov_data/datasets/<session_id>/dog_x30/` | `clouds/*.tbin.lz4` | 全分辨率无损 `float32 (N, 5)`：`[x, y, z, intensity, offset_time_s]`（保留逐点相对扫描时间，供离线运动去畸变） |
+| | `imu.csv` | 原生高频 `/imu/data`（时间戳、四元数姿态、三轴角速度、三轴线加速度） |
+| | `kinematics.jsonl` | `/leg_odom` 腿部里程计、`/odom`、`/joint_states` 12 关节角、`/robot_gait_state` 步态与定位匹配残差 |
+| | `images/*.jpg` + `camera_frames.jsonl` | 可选 `5 Hz` `/camera/left/rect/image` 视觉参考帧 |
+| | `frames.jsonl` | 逐帧 SLAM `TF(map <- base_link)`、地面高度、狗端原始候选框与跟踪框、在线空地配准矩阵及全局融合目标 |
+| | `clock_sync.jsonl` + `calibration.json` | 双机双向 `ping/pong` 时钟偏移/RTT 序列、同步握手耗时、`/tf_static` 外参与相机内参快照 |
+| **无人机 P450**<br>`/home/amov/MrJQ_develop/datasets/<session_id>/uav_p450/` | `raw_clouds/*.tbin.lz4` | 原生 `LivoxCustomMsg` 无损 `float32 (N, 5)`：`[x, y, z, reflectivity, offset_time_s]` |
+| | `deskewed_clouds/*.tbin.lz4` | `FAST-LIO` 去畸变水平地面系无损 `float32 (M, 4)`：`[x, y, z, intensity]`（可直接用于 3D 检测标注与评测） |
+| | `imu.csv` + `odometry.csv` | `200 Hz` `/livox/imu` 原生惯导与 `FAST-LIO` `/Odometry` 6DoF 轨迹 |
+| | `images/*.jpg` + `rgb_frames.jsonl` | 可选 `5 Hz` D435i RGB 参考图像及机载 `YOLO11s` 2D 检测框与耗时 |
+| | `frames.jsonl` + `calibration.json` | 逐帧机载 `CenterPoint/PointPillars` 原始 3D 框、几何聚类、3D 跟踪轨迹、`fastlio_mid360.yaml` 与相机外参快照 |
+
+除网页控制台可视化选择任意本地目标目录拉取外，也可使用跨平台命令行工具 [dataset_tool.py](scripts/dataset_tool.py)：
+
+```powershell
+# 1. 查看双端 SSD 上的历史采集会话
+python scripts/dataset_tool.py list
+
+# 2. 拉取最新会话到自定义文件夹并自动解包为标准 float32 .bin 点云
+python scripts/dataset_tool.py pull --session latest --out-dir D:\MyDatasets --unpack-bin
+```
+
+勾选 **“解包为标准 `.bin` 点云”**（或传入 `--unpack-bin`）后，工具会在保留原始 `.tbin.lz4` 的同时生成：
+- `dog_x30/clouds_xyzi_bin/*.bin` 与 `uav_p450/deskewed_clouds_xyzi_bin/*.bin`：标准 `4` 列 `float32 [x, y, z, intensity]`（`np.fromfile(path, dtype=np.float32).reshape(-1, 4)`，直接兼容 `OpenPCDet` / `MMDetection3D` / `labelCloud`）；
+- `dog_x30/clouds_xyzit_bin/*.bin` 与 `uav_p450/raw_clouds_xyzit_bin/*.bin`：完整 `5` 列 `float32 [x, y, z, intensity/reflectivity, offset_time_s]`（`reshape(-1, 5)`，供离线 LIO 去畸变建图）。

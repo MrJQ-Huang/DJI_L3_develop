@@ -1,10 +1,14 @@
 """Regression for the shared Livox coordinate convention and exact FAST-LIO pairing."""
 
+import json
+from pathlib import Path
+import tempfile
 from types import SimpleNamespace as NS
 import unittest
 import struct
 import numpy as np
 
+from dataset_recorder import UavDatasetRecorder, pack_tbin_lz4, unpack_tbin_lz4
 from lio_bridge import LioBridge, RawScan, ScanReference, body_from_ground, inverse
 from lio_bridge import load_body_from_lidar, rigid, transform_points
 
@@ -29,7 +33,10 @@ class LioBridgeTest(unittest.TestCase):
                          for t in (100, 97_000_000, 70))
         scan = RawScan.from_serialized(data[:-1])
         self.assertEqual(scan.end_ns, base + 97_000_000)
+        self.assertEqual(scan.base_ns, base)
         np.testing.assert_array_equal(scan.points[:, 3], [36, 36, 36])
+        self.assertEqual(scan.points_5d.shape, (3, 5))
+        np.testing.assert_allclose(scan.points_5d[:, 4], [100e-9, 97e-3, 70e-9], rtol=1e-6)
 
     def test_inverse_pitch_and_odom_pair_use_body_once(self):
         body = load_body_from_lidar()
@@ -85,3 +92,44 @@ class LioBridgeTest(unittest.TestCase):
         fb = bridge.fallback_odometry(t0 + 350_000_000)
         self.assertIsNotNone(fb)
         self.assertAlmostEqual(float(fb.position[0]), 4.2, places=5)
+
+    def test_dataset_recorder_lossless_roundtrip_and_manifest(self):
+        rng = np.random.default_rng(42)
+        pts5 = rng.normal(size=(128, 5)).astype(np.float32)
+        pts5[:, 4] = np.linspace(0.0, 0.1, 128, dtype=np.float32)
+        blob = pack_tbin_lz4(pts5)
+        restored = unpack_tbin_lz4(blob)
+        np.testing.assert_array_equal(restored, pts5)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rec = UavDatasetRecorder(base_dir=tmp, min_free_gb=0.01)
+            st = rec.start('20261219_180000_unit', save_images=True)
+            self.assertEqual(st['state'], 'recording')
+            rec.record_imu(1_000_000_000, 10, (0.01, -0.02, 0.03), (0.0, 0.1, 9.81))
+            rec.record_odometry(1_000_000_000, 0, [1.0, 2.0, 0.5], [0.0, 0.0, 0.0, 1.0], [0.2, 0.0, 0.0])
+            img = np.zeros((64, 96, 3), dtype=np.uint8)
+            rec.record_rgb(img, 1.0, 1.0, [[10, 12, 40, 60, 0.88]], 7.5)
+            rec.record_lidar_scan(
+                pts5,
+                pts5[:, :4],
+                1_100_000_000,
+                1_100_000_000,
+                {'uav_height_m': 1.2, 'imu_valid': True},
+                {'valid': True, 'pos_m': [1.0, 2.0, 0.5]},
+                {'enabled': True, 'tracks_3d': [], 'raw_3d_boxes': [[1.0, 0.0, 0.8, 0.6, 0.6, 1.7, 0.0, 0.9]]},
+                raw_base_ns=1_000_000_000,
+            )
+            done = rec.stop()
+            self.assertEqual(done['frames'], 1)
+            self.assertEqual(done['imu_count'], 1)
+            self.assertEqual(done['odom_count'], 1)
+            self.assertEqual(done['images'], 1)
+            sdir = Path(tmp) / '20261219_180000_unit' / 'uav_p450'
+            manifest = json.loads((sdir / 'manifest.json').read_text(encoding='utf-8'))
+            self.assertEqual(manifest['frames_written'], 1)
+            saved_raw = unpack_tbin_lz4((sdir / 'raw_clouds' / '000000.tbin.lz4').read_bytes())
+            np.testing.assert_array_equal(saved_raw, pts5)
+
+
+if __name__ == '__main__':
+    unittest.main()

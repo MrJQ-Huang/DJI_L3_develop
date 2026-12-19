@@ -46,7 +46,12 @@ from scipy.spatial.transform import Rotation
 import rospy
 import tf2_ros
 from nav_msgs.msg import Odometry
-from sensor_msgs.msg import JointState, PointCloud2
+from sensor_msgs.msg import CameraInfo, Image, Imu, JointState, PointCloud2
+try:
+    from std_msgs.msg import Float64MultiArray, Int32
+    from tf2_msgs.msg import TFMessage
+except ImportError:
+    Float64MultiArray = Int32 = TFMessage = object
 
 from air_ground_core.object_fusion import (
     CO_OBSERVED,
@@ -66,7 +71,11 @@ from air_ground_core.registration import (
     transform_points,
     yaw_transform,
 )
-from air_ground_core.uav_client import SshOptions, UavSnapshot, UavStreamClient
+from air_ground_core.uav_client import STATUS as UAV_CH_STATUS, SshOptions, UavSnapshot, UavStreamClient
+try:
+    from dataset_recorder import DogDatasetRecorder, ros_image_to_cv2
+except ImportError:
+    from dog_perception.dataset_recorder import DogDatasetRecorder, ros_image_to_cv2
 from onboard_detector import (
     DogGroundNormalizer,
     OpenVinoCenterPointDetector,
@@ -75,7 +84,7 @@ from onboard_detector import (
     count_points_in_boxes,
 )
 from wire_stream import pack_joint_frame, pack_status, validate_control
-from x30_cloud_sender import extract_xyzi_and_end_ns
+from x30_cloud_sender import extract_xyzi_and_end_ns, extract_xyzit_and_end_ns
 
 
 def pose_to_matrix(xyz, quat_xyzw) -> np.ndarray:
@@ -286,6 +295,21 @@ class X30JointPerceptionMaster:
             if not args.no_record
             else None
         )
+        self.dataset_recorder = DogDatasetRecorder(base_dir=Path(args.record_dir) / "datasets")
+        self._pending_sync_session = None  # (session_id, armed_mono)
+        self._calib_lock = threading.Lock()
+        self._static_tfs = {}
+        self._camera_left_info = None
+        self._joint_ctx_lock = threading.Lock()
+        self._latest_joint_ctx = {
+            "T_world_from_map": np.eye(4),
+            "uav_state": "disconnect",
+            "registration_state": "SEARCHING",
+            "alignment": None,
+            "T_world_from_uav_ground": None,
+            "uav_pose_world": None,
+            "fused_targets": [],
+        }
 
         # Shared slots
         self.dog_lock = threading.Lock()
@@ -316,6 +340,17 @@ class X30JointPerceptionMaster:
         self.odom_lock = threading.Lock()
         self.latest_odom = None
         self.odom_sub = rospy.Subscriber("/odom", Odometry, self._on_odom, queue_size=5)
+        self.leg_odom_sub = rospy.Subscriber("/leg_odom", Odometry, self._on_leg_odom, queue_size=20)
+        self.imu_sub = rospy.Subscriber("/imu/data", Imu, self._on_imu, queue_size=50)
+        self.tf_static_sub = rospy.Subscriber("/tf_static", TFMessage, self._on_tf_static, queue_size=5)
+        self.cam_info_sub = rospy.Subscriber("/camera/left/rect/info", CameraInfo, self._on_cam_info, queue_size=2)
+        self.cam_img_sub = rospy.Subscriber(
+            "/camera/left/rect/image", Image, self._on_cam_image, queue_size=1, buff_size=4 * 1024 * 1024
+        )
+        self.gait_sub = rospy.Subscriber("/robot_gait_state", Int32, self._on_gait_state, queue_size=5)
+        self.loc_err_sub = rospy.Subscriber(
+            "/localization_status/matching_error", Float64MultiArray, self._on_loc_matching_err, queue_size=5
+        )
         self.cloud_sub = rospy.Subscriber(
             args.topic, PointCloud2, self._on_dog_cloud, queue_size=1, buff_size=16 * 1024 * 1024
         )
@@ -511,6 +546,140 @@ class X30JointPerceptionMaster:
                 yaw_transform(x=obj.get("x", 1.0), y=obj.get("y", 0.0), yaw_deg=obj.get("yaw_deg", 0.0)),
                 force=obj.get("force", False),
             )
+        elif cmd == "set_dataset_record":
+            self._handle_dataset_record_cmd(obj)
+
+    def _build_dog_calibration_snapshot(self) -> dict:
+        with self._calib_lock:
+            static_tfs = dict(self._static_tfs)
+            cam_info = dict(self._camera_left_info) if self._camera_left_info else None
+        looked_up = {}
+        for parent, child in (("base_link", "lidar_link"), ("base_link", "imu_link"), ("base_link", "camera_left")):
+            try:
+                tr = self.tf_buffer.lookup_transform(parent, child, rospy.Time(0))
+                t, q = tr.transform.translation, tr.transform.rotation
+                looked_up["%s->%s" % (parent, child)] = {
+                    "xyz": [float(t.x), float(t.y), float(t.z)],
+                    "quat_xyzw": [float(q.x), float(q.y), float(q.z), float(q.w)],
+                }
+            except Exception:
+                pass
+        return {
+            "tf_static": static_tfs,
+            "tf_lookup": looked_up,
+            "camera_left_rect_info": cam_info,
+            "dog_detector_model": self.dog_model_label,
+            "uav_host": self.args.uav_host,
+        }
+
+    def _handle_dataset_record_cmd(self, obj: dict):
+        want_active = bool(obj.get("active", False))
+        if not want_active:
+            self._pending_sync_session = None
+            if self.uav_client is not None:
+                try:
+                    self.uav_client.send({"cmd": "set_record", "active": False})
+                except Exception:
+                    pass
+            self.dataset_recorder.stop()
+            return
+
+        uav_snap = self.uav_client.latest.read() if self.uav_client is not None else None
+        if uav_snap is None or uav_snap.state != "connected":
+            self._pending_sync_session = None
+            self.dataset_recorder.abort("无人机未连接，无法开启双端同步采集")
+            return
+
+        raw_tag = str(obj.get("tag") or "capture").strip() or "capture"
+        session_id = "%s_%s" % (datetime.now().strftime("%Y%m%d_%H%M%S"), raw_tag)
+        save_images = bool(obj.get("save_images", True))
+        try:
+            self.dataset_recorder.arm(
+                session_id,
+                save_images=save_images,
+                calibration_info=self._build_dog_calibration_snapshot(),
+            )
+        except Exception as exc:
+            self._pending_sync_session = None
+            self.dataset_recorder.abort("机器狗开启采集失败: " + str(exc))
+            return
+
+        self._pending_sync_session = (session_id, time.monotonic())
+        try:
+            self.uav_client.send(
+                {
+                    "cmd": "set_record",
+                    "active": True,
+                    "session_id": session_id,
+                    "save_images": save_images,
+                }
+            )
+            self.uav_client.send(self.uav_client.clock.ping(time.monotonic()))
+        except Exception as exc:
+            self._pending_sync_session = None
+            self.dataset_recorder.abort("向无人机发送同步采集指令失败: " + str(exc))
+
+    def _on_uav_packet(self, channel: int, payload: bytes, when_mono: float, snapshot: UavSnapshot):
+        if channel != UAV_CH_STATUS:
+            return
+        try:
+            data = json.loads(payload)
+        except Exception:
+            return
+        model = data.get("model")
+        state = data.get("state")
+        if model == "clock" and state == "pong":
+            if self.dataset_recorder.state in ("arming", "recording"):
+                self.dataset_recorder.record_clock_pong(
+                    time.time_ns(),
+                    int(round(when_mono * 1e9)),
+                    int(data.get("aircraft_ns") or 0),
+                    snapshot.rtt_ms,
+                )
+        elif model == "recorder":
+            pending = self._pending_sync_session
+            if pending is not None and data.get("session_id") == pending[0]:
+                if state == "recording":
+                    self._pending_sync_session = None
+                    if self.dataset_recorder.open_gate(data, uav_rtt_ms=snapshot.rtt_ms):
+                        sys.stderr.write(
+                            "[x30_joint] DUAL-END DATASET RECORDING STARTED: %s (handshake=%.2fms)\n"
+                            % (pending[0], self.dataset_recorder.handshake_ms)
+                        )
+                        sys.stderr.flush()
+                elif state == "error":
+                    self._pending_sync_session = None
+                    self.dataset_recorder.abort(
+                        "无人机开启采集失败: " + str(data.get("error") or "未知错误")
+                    )
+
+    def dataset_recorder_meta(self, uav: UavSnapshot) -> dict:
+        dog_st = self.dataset_recorder.status_dict()
+        uav_rec = dict((uav.statuses or {}).get("recorder", {})) if (uav and uav.statuses) else {}
+        uav_st = {
+            "state": uav_rec.get("state", "offline" if (not uav or uav.state != "connected") else "idle"),
+            "session_id": uav_rec.get("session_id", ""),
+            "frames": int(uav_rec.get("frames", 0)),
+            "imu_count": int(uav_rec.get("imu_count", 0)),
+            "odom_count": int(uav_rec.get("odom_count", 0)),
+            "images": int(uav_rec.get("images", 0)),
+            "bytes": int(uav_rec.get("bytes", 0)),
+            "dropped": int(uav_rec.get("dropped", 0)),
+            "free_gb": uav_rec.get("free_gb"),
+            "error": uav_rec.get("error", ""),
+        }
+        overall = dog_st["state"]
+        err = dog_st["error"] or (uav_st["error"] if uav_st["state"] == "error" else "")
+        return {
+            "state": overall,
+            "active": overall in ("arming", "recording"),
+            "session_id": dog_st["session_id"],
+            "save_images": dog_st["save_images"],
+            "handshake_ms": dog_st["handshake_ms"],
+            "error": err,
+            "dog": dog_st,
+            "uav": uav_st,
+        }
 
     def disconnect(self):
         old, self.uav_client = self.uav_client, None
@@ -553,16 +722,117 @@ class X30JointPerceptionMaster:
             return
         p = msg.pose.pose.position
         q = msg.pose.pose.orientation
+        xyz = [float(p.x), float(p.y), float(p.z)]
+        quat = [float(q.x), float(q.y), float(q.z), float(q.w)]
         with self.odom_lock:
-            self.latest_odom = (
+            self.latest_odom = (stamp_ns, xyz, quat)
+        if self.dataset_recorder.gate_open:
+            lv = msg.twist.twist.linear
+            av = msg.twist.twist.angular
+            self.dataset_recorder.record_odom_sample(
+                "odom",
                 stamp_ns,
-                [float(p.x), float(p.y), float(p.z)],
-                [float(q.x), float(q.y), float(q.z), float(q.w)],
+                time.monotonic(),
+                xyz,
+                quat,
+                (lv.x, lv.y, lv.z),
+                (av.x, av.y, av.z),
             )
 
+    def _on_leg_odom(self, msg: Odometry):
+        if not self.dataset_recorder.gate_open:
+            return
+        p = msg.pose.pose.position
+        q = msg.pose.pose.orientation
+        lv = msg.twist.twist.linear
+        av = msg.twist.twist.angular
+        self.dataset_recorder.record_odom_sample(
+            "leg_odom",
+            int(msg.header.stamp.to_nsec()),
+            time.monotonic(),
+            (p.x, p.y, p.z),
+            (q.x, q.y, q.z, q.w),
+            (lv.x, lv.y, lv.z),
+            (av.x, av.y, av.z),
+        )
+
+    def _on_imu(self, msg: Imu):
+        if not self.dataset_recorder.gate_open:
+            return
+        q = msg.orientation
+        g = msg.angular_velocity
+        a = msg.linear_acceleration
+        self.dataset_recorder.record_imu(
+            int(msg.header.stamp.to_nsec()),
+            time.monotonic_ns(),
+            (q.x, q.y, q.z, q.w),
+            (g.x, g.y, g.z),
+            (a.x, a.y, a.z),
+        )
+
+    def _on_tf_static(self, msg: TFMessage):
+        with self._calib_lock:
+            for tr in getattr(msg, "transforms", ()):
+                parent = str(tr.header.frame_id).lstrip("/")
+                child = str(tr.child_frame_id).lstrip("/")
+                t = tr.transform.translation
+                q = tr.transform.rotation
+                self._static_tfs["%s->%s" % (parent, child)] = {
+                    "xyz": [float(t.x), float(t.y), float(t.z)],
+                    "quat_xyzw": [float(q.x), float(q.y), float(q.z), float(q.w)],
+                }
+
+    def _on_cam_info(self, msg: CameraInfo):
+        with self._calib_lock:
+            if self._camera_left_info is not None:
+                return
+            self._camera_left_info = {
+                "frame_id": str(msg.header.frame_id),
+                "width": int(msg.width),
+                "height": int(msg.height),
+                "distortion_model": str(msg.distortion_model),
+                "K": [float(v) for v in msg.K],
+                "D": [float(v) for v in msg.D],
+                "R": [float(v) for v in msg.R],
+                "P": [float(v) for v in msg.P],
+            }
+
+    def _on_cam_image(self, msg: Image):
+        mono_s = time.monotonic()
+        if not self.dataset_recorder.wants_image_now(mono_s):
+            return
+        cv_img = ros_image_to_cv2(msg)
+        if cv_img is not None:
+            self.dataset_recorder.record_camera_image(
+                cv_img, int(msg.header.stamp.to_nsec()), mono_s, str(msg.encoding)
+            )
+
+    def _on_gait_state(self, msg: Int32):
+        if not self.dataset_recorder.gate_open:
+            return
+        self.dataset_recorder.record_aux_event("gait_state", {"state": int(msg.data)})
+
+    def _on_loc_matching_err(self, msg: Float64MultiArray):
+        if not self.dataset_recorder.gate_open:
+            return
+        self.dataset_recorder.record_aux_event(
+            "loc_matching_error", {"data": [round(float(x), 6) for x in getattr(msg, "data", ())]}
+        )
+
     def _on_joint_states(self, msg: JointState):
+        names = list(msg.name)
+        positions = [float(v) for v in msg.position]
         with self.js_lock:
-            self.latest_joint_states = (list(msg.name), [float(v) for v in msg.position])
+            self.latest_joint_states = (names, positions)
+        if self.dataset_recorder.gate_open:
+            self.dataset_recorder.record_joint_states(
+                int(msg.header.stamp.to_nsec()),
+                time.monotonic(),
+                names,
+                positions,
+                getattr(msg, "velocity", ()),
+                getattr(msg, "effort", ()),
+            )
 
     def _lookup_dog_transforms(self, scan_end_ns: int):
         """Return (pose_valid, xyz_base, quat_base, T_map_from_lidar, T_map_from_base)."""
@@ -602,15 +872,17 @@ class X30JointPerceptionMaster:
     def _on_dog_cloud(self, msg: PointCloud2):
         recv_mono = time.monotonic()
         try:
-            xyzi, scan_end_ns = extract_xyzi_and_end_ns(msg)
+            xyzit, scan_base_ns, scan_end_ns = extract_xyzit_and_end_ns(msg)
+            xyzi = np.ascontiguousarray(xyzit[:, :4], dtype=np.float32)
         except Exception as exc:
             sys.stderr.write(f"[x30_joint] extract error: {exc}\n")
             return
+        header_ns = int(msg.header.stamp.to_nsec())
         pose_valid, xyz, quat, T_map_lidar, T_map_base = self._lookup_dog_transforms(scan_end_ns)
         scan = (
             xyzi,
             scan_end_ns,
-            int(msg.header.stamp.to_nsec()),
+            header_ns,
             recv_mono,
             pose_valid,
             xyz,
@@ -624,6 +896,65 @@ class X30JointPerceptionMaster:
         with self.infer_cond:
             self.latest_infer_scan = scan
             self.infer_cond.notify_all()
+
+        if self.dataset_recorder.gate_open:
+            with self.det_lock:
+                dog_tracked = list(self.latest_dog_tracked)
+                dog_raw_base = [
+                    [round(float(v), 4) for v in b7] + [round(float(sc), 4)]
+                    for b7, sc, st_m in self.latest_dog_raw_boxes_base
+                    if recv_mono - st_m <= 0.75
+                ]
+                dog_infer_ms = round(float(self.latest_dog_infer_ms), 2)
+                floor_z = round(float(self.latest_floor_z), 4)
+                floor_state = self.latest_floor_state
+            with self._joint_ctx_lock:
+                jctx = dict(self._latest_joint_ctx)
+            T_w_base = jctx["T_world_from_map"] @ T_map_base
+            w_xyz, w_quat, w_rpy = matrix_to_xyz_quat(T_w_base)
+            tracked_ser = []
+            for trk in dog_tracked:
+                if isinstance(trk, dict):
+                    tracked_ser.append(trk)
+                elif hasattr(trk, "__dict__"):
+                    tracked_ser.append({k: v for k, v in trk.__dict__.items() if not k.startswith("_")})
+            frame_meta = {
+                "header_ns": header_ns,
+                "scan_base_ns": scan_base_ns,
+                "scan_end_ns": scan_end_ns,
+                "orig_frame_id": str(msg.header.frame_id),
+                "pose_valid": bool(pose_valid),
+                "T_map_from_base": {
+                    "xyz": [round(v, 5) for v in xyz],
+                    "quat_xyzw": [round(v, 6) for v in quat],
+                    "matrix_4x4": np.round(T_map_base, 6).tolist(),
+                },
+                "T_map_from_lidar": np.round(T_map_lidar, 6).tolist(),
+                "T_world_from_base": {
+                    "xyz": [round(v, 5) for v in w_xyz],
+                    "quat_xyzw": [round(v, 6) for v in w_quat],
+                    "rpy_deg": w_rpy,
+                },
+                "floor_z_m": floor_z,
+                "floor_state": floor_state,
+                "online_dog_detection": {
+                    "enabled": bool(self.dog_detect_enabled),
+                    "model": self.dog_model_label,
+                    "conf_thresh": float(self.args.conf),
+                    "infer_ms": dog_infer_ms,
+                    "raw_boxes_base": dog_raw_base,
+                    "tracked_boxes": tracked_ser,
+                },
+                "online_air_ground_registration": {
+                    "uav_state": jctx["uav_state"],
+                    "registration_state": jctx["registration_state"],
+                    "alignment": jctx["alignment"],
+                    "T_world_from_uav_ground": jctx["T_world_from_uav_ground"],
+                    "uav_pose_world": jctx["uav_pose_world"],
+                },
+                "online_global_fused_targets": jctx["fused_targets"],
+            }
+            self.dataset_recorder.record_lidar_frame(xyzit, frame_meta)
 
     def dog_inference_loop(self):
         try:
@@ -760,7 +1091,9 @@ class X30JointPerceptionMaster:
             return UavSnapshot(state="paused")
         if self.uav_client is None:
             self.connects += 1
-            self.uav_client = UavStreamClient(self.ssh_opts, decode_images=False)
+            self.uav_client = UavStreamClient(
+                self.ssh_opts, packet_sink=self._on_uav_packet, decode_images=False
+            )
             self._uav_config_sent = False
             self._last_uav_connect_try = now
             self._lock_started_mono = now
@@ -883,6 +1216,35 @@ class X30JointPerceptionMaster:
                     print("Control failed:", exc, file=sys.stderr)
             period_s = 1.0 / max(2.0, self.args.stream_hz)
             uav = self._ensure_uav_connected(t0)
+
+            pending_sync = self._pending_sync_session
+            if pending_sync is not None:
+                exp_sid, armed_t = pending_sync
+                uav_rec_st = dict((uav.statuses or {}).get("recorder", {}))
+                if uav_rec_st.get("session_id") == exp_sid and uav_rec_st.get("state") == "recording":
+                    self._pending_sync_session = None
+                    if self.dataset_recorder.open_gate(uav_rec_st, uav_rtt_ms=uav.rtt_ms):
+                        sys.stderr.write(
+                            "[x30_joint] DUAL-END DATASET RECORDING STARTED: %s (handshake=%.2fms)\n"
+                            % (exp_sid, self.dataset_recorder.handshake_ms)
+                        )
+                        sys.stderr.flush()
+                elif uav_rec_st.get("session_id") == exp_sid and uav_rec_st.get("state") == "error":
+                    self._pending_sync_session = None
+                    self.dataset_recorder.abort(
+                        "无人机开启采集失败: " + str(uav_rec_st.get("error") or "未知错误")
+                    )
+                elif uav.state != "connected":
+                    self._pending_sync_session = None
+                    self.dataset_recorder.abort("握手期间无人机连接中断，已取消双端采集")
+                elif (t0 - armed_t) > 4.5:
+                    self._pending_sync_session = None
+                    if self.uav_client is not None:
+                        try:
+                            self.uav_client.send({"cmd": "set_record", "active": False})
+                        except Exception:
+                            pass
+                    self.dataset_recorder.abort("等待无人机同步启动超时 (>4.5s)，请先同步机载脚本")
 
             with self.dog_lock:
                 dog_scan = self.latest_dog_scan
@@ -1136,6 +1498,25 @@ class X30JointPerceptionMaster:
                 }
 
             uav_lidar_st = dict((uav.statuses or {}).get("lidar", {}))
+            T_world_from_map_cur = (
+                self.reference.world_from_lidar
+                if self.reference.ready and self.reference.world_from_lidar is not None
+                else rigid(None, [0.0, 0.0, -floor_z])
+            )
+            with self._joint_ctx_lock:
+                self._latest_joint_ctx = {
+                    "T_world_from_map": T_world_from_map_cur.copy(),
+                    "uav_state": uav.state,
+                    "registration_state": self.registration.state,
+                    "alignment": aln_info,
+                    "T_world_from_uav_ground": (
+                        np.round(self._world_from_uav_ground, 6).tolist()
+                        if self._world_from_uav_ground is not None
+                        else None
+                    ),
+                    "uav_pose_world": uav_pose_world,
+                    "fused_targets": targets_out,
+                }
             uav_center_xy = uav_pose_world["xyz"][:2] if uav_pose_world else dog_xyz_w[:2]
             dog_wire = self._compose_wire_cloud(
                 dog_pts_world, "dog", self.args.dog_max_points, self.args.max_range_m, dog_xyz_w[:2]
@@ -1187,6 +1568,7 @@ class X30JointPerceptionMaster:
                 "fused_targets": targets_out,
                 "dog_tracked_count": len(dog_tracked),
                 "dog_joint_states": dog_js,
+                "dataset_recorder": self.dataset_recorder_meta(uav),
                 "send_dog_mono_ns": time.monotonic_ns(),
             }
 
@@ -1312,15 +1694,23 @@ class X30JointPerceptionMaster:
 
     def shutdown(self, reason: str):
         self.running = False
+        self._pending_sync_session = None
         with self.infer_cond:
             self.infer_cond.notify_all()
         with self.stream_cond:
             self.stream_cond.notify_all()
         if self.uav_client is not None:
             try:
+                if self.dataset_recorder.state in ("arming", "recording"):
+                    self.uav_client.send({"cmd": "set_record", "active": False})
+                    time.sleep(0.08)
                 self.uav_client.close(timeout=4.0)
             except Exception:
                 pass
+        try:
+            self.dataset_recorder.stop()
+        except Exception:
+            pass
         try:
             self.registration.close()
         except Exception:

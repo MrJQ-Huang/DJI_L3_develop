@@ -34,6 +34,8 @@ drivers/ars548_nebula/config/corner_reflector.local.yaml
 *.safetensors
 
 # X30 + AMOV joint perception local runtime artifacts
+datasets/
+dog_with_amov_Demo/datasets/
 dog_with_amov_Demo/.venv_export/
 dog_with_amov_Demo/.wheels_cp38/
 dog_with_amov_Demo/data/
