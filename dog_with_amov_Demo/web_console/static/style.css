@@ -207,6 +207,11 @@ b.err {
 #rgbPip[hidden] {
   display: none;
 }
+#replayBar button,
+#replayBar select {
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
 #rp_seek {
   flex: 1 1 auto;
   cursor: pointer;
