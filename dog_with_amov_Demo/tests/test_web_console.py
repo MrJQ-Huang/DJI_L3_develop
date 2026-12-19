@@ -537,3 +537,27 @@ def test_synchronized_dataset_recorder_and_safe_pull(tmp_path):
     assert np.array_equal(dog_xyzi, pts5[:, :4])
     assert np.array_equal(dog_xyzit, pts5)
     assert np.array_equal(uav_desk, pts5[:, :4])
+
+    # 4) Verify DatasetPlayer synchronized 3D replay & seek/step controls
+    from web_console.dataset_player import DatasetPlayer, discover_local_sessions
+
+    (pull_dest / "uav_p450" / "frames.jsonl").write_text(
+        json.dumps(
+            {
+                "frame_idx": 0,
+                "point_stamp_ns": 123456850,
+                "uav_wall_ns": 123456850,
+                "deskewed_cloud_file": "deskewed_clouds/000000.tbin.lz4",
+                "online_detections": {"enabled": True, "lidar_backend": "centerpoint", "lidar_infer_ms": 95.0},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    found = discover_local_sessions([pull_dest.parent])
+    assert len(found) == 1 and found[0]["session_id"] == sid
+    player = DatasetPlayer(pull_dest)
+    d_pts, u_pts, rep_meta = player.frame()
+    assert len(d_pts) == 256 and rep_meta["replay"]["total_frames"] == 1
+    player.apply_replay_control({"play": False, "seek": 0})
+    assert not player.playing and player.cursor_idx == 0

@@ -55,7 +55,30 @@
           <span class="dog">● X30 <em id="dogDist"></em></span
           ><span class="air">● P450 <em id="airDist"></em></span><span id="points"></span>
         </div>
+        <div id="rgbPip" hidden>
+          <div class="pipHead">
+            <span class="air">● P450 D435i 视觉参考</span>
+            <small id="pipInfo"></small>
+          </div>
+          <div class="pipWrap">
+            <img id="pipImg" alt="D435i RGB" />
+            <canvas id="pipBox"></canvas>
+          </div>
+        </div>
         <div id="labels"></div>
+        <div id="replayBar" hidden>
+          <button id="rp_prev" type="button" title="上一帧">⏮</button>
+          <button id="rp_play" type="button" class="primary">⏸ 暂停</button>
+          <button id="rp_next" type="button" title="下一帧">⏭</button>
+          <input id="rp_seek" type="range" min="0" max="100" value="0" step="1" />
+          <span id="rp_time">00:00.0 / 00:00.0</span>
+          <select id="rp_speed" aria-label="回放倍速">
+            <option value="0.5">0.5×</option>
+            <option value="1" selected>1.0×</option>
+            <option value="2">2.0×</option>
+            <option value="4">4.0×</option>
+          </select>
+        </div>
         <div class="foot">
           <span>MAP　/　Z ↑　 ·　网格 1 m</span><span>左键旋转　右键平移　滚轮缩放</span
           ><span id="fps"></span>
@@ -67,7 +90,7 @@
           <div class="row">
             <input id="host" aria-label="机器狗 IP" value="192.168.1.106" /><button id="live" class="primary">
               连接实机</button
-            ><button id="demo">仿真</button>
+            ><button id="demo">仿真</button><button id="replay_btn">回放</button>
           </div>
           <div class="row">
             <button id="pair">配置免密 SSH</button><button id="sync">同步狗端</button
@@ -120,6 +143,16 @@
             <button id="ds_pull" type="button">拉取选中会话到本地</button>
           </div>
           <div id="dsPullMsg" class="hint"></div>
+          <div class="subhead">本地数据集三维回放</div>
+          <div class="row">
+            <select id="local_sessions" aria-label="本地已拉取会话">
+              <option value="">扫描本地会话…</option>
+            </select>
+            <button id="local_refresh" type="button">扫描</button>
+          </div>
+          <div class="row">
+            <button id="play_local" type="button">播放选中本地会话</button>
+          </div>
         </section>
         <section>
           <h3 class="dog">X30 · 机载识别 <small id="dogState"></small></h3>

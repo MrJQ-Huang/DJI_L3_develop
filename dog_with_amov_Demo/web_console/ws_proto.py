@@ -6,7 +6,7 @@ import hashlib
 import json
 from pathlib import Path
 import struct
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -165,9 +165,10 @@ async def handle(r, w, app):
     try:
         head = await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), 5)
         first, *lines = head.decode("latin1").split("\r\n")
-        method, path, _ = first.split()
+        method, raw_target, _ = first.split()
         headers = {k.lower(): v.strip() for k, _, v in (l.partition(":") for l in lines)}
-        path = urlsplit(path).path
+        parsed_url = urlsplit(raw_target)
+        path, query = parsed_url.path, parsed_url.query
         host = headers.get("host", "")
         local = w.get_extra_info("peername")[0] in ("127.0.0.1", "::1") and urlsplit(
             "//" + host
@@ -191,6 +192,12 @@ async def handle(r, w, app):
             f = asset(path)
             if path == "/api/status":
                 code, mime, body = "200 OK", "application/json", json.dumps(app.status()).encode()
+            elif path == "/api/replay_image" and getattr(app, "player", None) is not None:
+                qs = parse_qs(query)
+                idx = int(qs.get("idx", ["-1"])[0])
+                jpg = app.player.get_rgb_jpeg(idx)
+                if jpg is not None:
+                    code, mime, cache, body = "200 OK", "image/jpeg", "public, max-age=300", jpg
             elif f:
                 code, body = "200 OK", f.read_bytes()
                 mime = {

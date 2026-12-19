@@ -178,13 +178,80 @@ b.err {
   flex: 0 0 96px;
 }
 #ds_sessions,
+#local_sessions,
 #pull_dir {
   flex: 1 1 auto;
   width: 0;
 }
 #ds_refresh,
+#local_refresh,
 #pick_dir {
   flex: 0 0 auto;
+}
+#replayBar {
+  position: absolute;
+  left: 16px;
+  right: 16px;
+  bottom: 36px;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  background: #0d1924eb;
+  border: 1px solid #3c596d;
+  border-radius: 8px;
+  backdrop-filter: blur(6px);
+}
+#replayBar[hidden],
+#rgbPip[hidden] {
+  display: none;
+}
+#rp_seek {
+  flex: 1 1 auto;
+  cursor: pointer;
+}
+#rp_time {
+  font: 12px monospace;
+  color: #72ebcd;
+  white-space: nowrap;
+}
+#rgbPip {
+  position: absolute;
+  top: 52px;
+  right: 14px;
+  z-index: 3;
+  width: 276px;
+  background: #0d1924eb;
+  border: 1px solid #3c596d;
+  border-radius: 8px;
+  overflow: hidden;
+  box-shadow: 0 8px 24px #0008;
+}
+.pipHead {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 5px 9px;
+  font-size: 11px;
+  border-bottom: 1px solid var(--line);
+}
+.pipWrap {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  background: #050a0f;
+}
+#pipImg,
+#pipBox {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+#pipBox {
+  pointer-events: none;
 }
 .row {
   margin-top: 9px;

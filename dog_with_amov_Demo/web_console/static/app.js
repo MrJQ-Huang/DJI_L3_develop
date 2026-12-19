@@ -252,7 +252,83 @@ const budgets = [
 let dsActive = false,
   prevDsActive = false,
   lastRecErr = "",
-  preferredSession = "";
+  preferredSession = "",
+  rpPlaying = true,
+  rpSeeking = false,
+  lastPipUrl = "",
+  latestYoloBoxes = [];
+const fmtTime = (s) => {
+  const v = Math.max(0, Number(s) || 0),
+    m = Math.floor(v / 60),
+    r = (v % 60).toFixed(1);
+  return String(m).padStart(2, "0") + ":" + r.padStart(4, "0");
+};
+function drawPipBoxes() {
+  const img = $("pipImg"),
+    cvs = $("pipBox");
+  const nw = img.naturalWidth || 640,
+    nh = img.naturalHeight || 480;
+  cvs.width = nw;
+  cvs.height = nh;
+  const ctx = cvs.getContext("2d");
+  ctx.clearRect(0, 0, nw, nh);
+  ctx.lineWidth = 3;
+  ctx.font = "bold 16px monospace";
+  for (const b of latestYoloBoxes) {
+    if (!Array.isArray(b) || b.length < 5) continue;
+    const [x1, y1, x2, y2, sc] = b;
+    ctx.strokeStyle = "#50e6bf";
+    ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+    const lbl = "PERSON " + Math.round(sc * 100) + "%";
+    ctx.fillStyle = "#081a1de0";
+    ctx.fillRect(x1, Math.max(0, y1 - 22), ctx.measureText(lbl).width + 10, 22);
+    ctx.fillStyle = "#50e6bf";
+    ctx.fillText(lbl, x1 + 5, Math.max(16, y1 - 5));
+  }
+}
+$("pipImg").onload = drawPipBoxes;
+function refreshLocalDatasets() {
+  send("list_local_datasets", { dir: $("pull_dir").value.trim() });
+}
+function renderReplayUI(m) {
+  const s = m.console || {},
+    isReplay = s.mode === "replay",
+    rp = m.replay;
+  $("replayBar").hidden = !isReplay || !rp;
+  if (!isReplay || !rp) {
+    $("rgbPip").hidden = true;
+    return;
+  }
+  rpPlaying = Boolean(rp.playing);
+  $("rp_play").textContent = rpPlaying ? "⏸ 暂停" : "▶ 播放";
+  $("rp_seek").max = Math.max(0, (rp.total_frames || 1) - 1);
+  if (!rpSeeking) $("rp_seek").value = rp.frame_idx || 0;
+  text(
+    "rp_time",
+    fmtTime(rp.elapsed_s) +
+      " / " +
+      fmtTime(rp.duration_s) +
+      " · 帧 " +
+      ((rp.frame_idx || 0) + 1) +
+      "/" +
+      (rp.total_frames || 0),
+  );
+  if (!$("rp_speed").matches(":active")) $("rp_speed").value = String(rp.speed || 1);
+  if (rp.rgb && rp.rgb.url) {
+    $("rgbPip").hidden = false;
+    latestYoloBoxes = rp.rgb.yolo_boxes_2d || [];
+    text(
+      "pipInfo",
+      "YOLO " + latestYoloBoxes.length + " 框 · " + fmt(rp.rgb.yolo_infer_ms, 0, "ms"),
+    );
+    if (rp.rgb.url !== lastPipUrl) {
+      lastPipUrl = rp.rgb.url;
+      $("pipImg").src = rp.rgb.url;
+    } else drawPipBoxes();
+  } else {
+    $("rgbPip").hidden = true;
+  }
+}
 const savedPullDir = localStorage.getItem("ag_pull_dir");
 if (savedPullDir) $("pull_dir").value = savedPullDir;
 function refreshDatasets(preferId = "") {
@@ -310,9 +386,9 @@ function ui(m) {
     t = m.telemetry,
     s = m.console;
   if (!$("host").dataset.edited) $("host").value = s.x30_host;
-  text("source", s.mode === "demo" ? "离线仿真" : "实机 SSH");
+  text("source", s.mode === "demo" ? "离线仿真" : s.mode === "replay" ? "数据集回放" : "实机 SSH");
   text("notice", m.dog_model_error || t.uav_config_error || (m.uav_state === "error" ? m.uav_message : "") || s.message);
-  text("conn", s.mode === "demo" ? "DEMO" : "LIVE");
+  text("conn", s.mode === "demo" ? "DEMO" : s.mode === "replay" ? "REPLAY" : "LIVE");
   text("dogDist", fmt(m.dog_pose_world?.distance_m, 1, " m"));
   text("airDist", fmt(m.uav_pose_world?.distance_m, 1, " m"));
   text("reg", m.registration_state === "ANCHORED" ? "ANCHORED · 分离保持" : m.registration_state);
@@ -364,6 +440,7 @@ function ui(m) {
     $("budget").children[i].classList.toggle("on", c.dog_max_points === d && c.uav_max_points === u),
   );
   renderDatasetPanel(m);
+  renderReplayUI(m);
   const rows = [
     ["01　本站 ↔ X30"],
     [
@@ -495,17 +572,47 @@ function connect() {
           sel.append(opt);
         }
       }
+    } else if (r.cmd === "list_local_datasets") {
+      const sel = $("local_sessions"),
+        rows = r.sessions || [],
+        prev = sel.value;
+      sel.innerHTML = "";
+      if (!rows.length) {
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = "本地暂无已拉取数据集";
+        sel.append(opt);
+      } else {
+        for (const it of rows) {
+          const opt = document.createElement("option");
+          opt.value = it.path;
+          opt.textContent =
+            it.session_id +
+            " (" +
+            it.dog_frames +
+            "帧 · " +
+            fmt(it.duration_s, 1, "s") +
+            (it.has_rgb ? " · RGB" : "") +
+            ")";
+          if (it.path === prev) opt.selected = true;
+          sel.append(opt);
+        }
+      }
     } else if (r.cmd === "pick_local_dir") {
       if (r.path) {
         $("pull_dir").value = r.path;
         localStorage.setItem("ag_pull_dir", r.path);
         toast("已选择保存目录: " + r.path);
+        refreshLocalDatasets();
       }
     } else if (r.cmd === "pull_dataset") {
       toast("开始拉取会话 " + r.session_id + " …");
     }
   };
-  socket.onopen = () => refreshDatasets();
+  socket.onopen = () => {
+    refreshDatasets();
+    refreshLocalDatasets();
+  };
 }
 connect();
 setInterval(async () => {
@@ -545,6 +652,13 @@ for (const id of ["live", "demo"])
       host: $("host").value,
       user: $("user").value,
     });
+$("replay_btn").onclick = () =>
+  send("switch_source_mode", {
+    mode: "replay",
+    host: $("host").value,
+    user: $("user").value,
+    replay_dir: $("local_sessions").value || $("pull_dir").value.trim(),
+  });
 $("sync").onclick = () => {
   toast("正在同步狗端全量脚本…");
   send("sync_remote_scripts", { host: $("host").value, user: $("user").value });
@@ -624,4 +738,23 @@ $("ds_pull").onclick = () => {
     target_dir: dir,
     unpack_bin: $("unpack_bin").checked,
   });
+};
+$("local_refresh").onclick = () => refreshLocalDatasets();
+$("play_local").onclick = () => {
+  const dir = $("local_sessions").value || $("pull_dir").value.trim();
+  if (!dir) {
+    toast("请先扫描或选择本地会话目录");
+    return;
+  }
+  send("switch_source_mode", { mode: "replay", host: $("host").value, user: $("user").value, replay_dir: dir });
+};
+$("rp_play").onclick = () => send("replay_control", { play: !rpPlaying });
+$("rp_prev").onclick = () => send("replay_control", { step: -1 });
+$("rp_next").onclick = () => send("replay_control", { step: 1 });
+$("rp_speed").onchange = (e) => send("replay_control", { speed: +e.target.value });
+$("rp_seek").onpointerdown = () => (rpSeeking = true);
+$("rp_seek").oninput = (e) => send("replay_control", { seek: +e.target.value });
+$("rp_seek").onchange = (e) => {
+  rpSeeking = false;
+  send("replay_control", { seek: +e.target.value });
 };
