@@ -64,18 +64,18 @@ def probe(host):
         return None
 
 
-def ssh(host, user, password=False):
+def ssh(host, user, password=False, bulk=False):
     if not re.fullmatch("[a-zA-Z_][a-zA-Z0-9_-]*", user):
         raise ValueError("用户名无效")
     args = [
         "ssh",
         "-T",
         "-o",
-        "ConnectTimeout=5",
+        "ConnectTimeout=6",
         "-o",
-        "ServerAliveInterval=5",
+        "ServerAliveInterval=" + ("15" if bulk else "5"),
         "-o",
-        "ServerAliveCountMax=2",
+        "ServerAliveCountMax=" + ("6" if bulk else "3"),
         "-o",
         "StrictHostKeyChecking=accept-new",
     ]
@@ -253,10 +253,17 @@ def list_remote_datasets(host, user, uav_host="amov-uav"):
     if not re.fullmatch("[a-zA-Z0-9_.-]+", uav_host):
         raise ValueError("无人机主机别名无效")
     dog_code = _remote_scan_code(DOG_DATASETS_DIR, "dog_x30", "clouds")
+    dog_cached_uav_code = _remote_scan_code(DOG_DATASETS_DIR, "uav_p450", "raw_clouds")
     dog_raw = run(ssh(host, user) + ["python3 -c " + shlex.quote(dog_code)])
     dog_map = json.loads(dog_raw.decode("utf-8", errors="replace").strip() or "{}")
 
     uav_map = {}
+    try:
+        cached_raw = run(ssh(host, user) + ["python3 -c " + shlex.quote(dog_cached_uav_code)])
+        uav_map.update(json.loads(cached_raw.decode("utf-8", errors="replace").strip() or "{}"))
+    except Exception:
+        pass
+
     uav_code = _remote_scan_code(UAV_DATASETS_DIR, "uav_p450", "raw_clouds")
     uav_cmd = (
         "ssh -o BatchMode=yes -o ConnectTimeout=3 "
@@ -266,9 +273,9 @@ def list_remote_datasets(host, user, uav_host="amov-uav"):
     )
     try:
         uav_raw = run(ssh(host, user) + [uav_cmd])
-        uav_map = json.loads(uav_raw.decode("utf-8", errors="replace").strip() or "{}")
+        uav_map.update(json.loads(uav_raw.decode("utf-8", errors="replace").strip() or "{}"))
     except Exception:
-        uav_map = {}
+        pass
 
     all_ids = sorted(set(dog_map.keys()) | set(uav_map.keys()), reverse=True)
     sessions = []
@@ -371,16 +378,32 @@ def safe_extract_tar_stream(fileobj, dest_dir: Path, progress_cb=None, label="")
                 src = tf.extractfile(member)
                 if src is None:
                     continue
-                with target.open("wb") as out_fp:
-                    while True:
-                        chunk = src.read(131072)
-                        if not chunk:
-                            break
-                        out_fp.write(chunk)
-                        extracted_bytes += len(chunk)
-                        if progress_cb is not None and extracted_bytes - last_notify >= 1048576:
-                            last_notify = extracted_bytes
-                            progress_cb(label, extracted_bytes)
+                tmp_target = target.with_name(target.name + ".part")
+                file_bytes = 0
+                try:
+                    with tmp_target.open("wb") as out_fp:
+                        while True:
+                            chunk = src.read(131072)
+                            if not chunk:
+                                break
+                            out_fp.write(chunk)
+                            file_bytes += len(chunk)
+                            extracted_bytes += len(chunk)
+                            if progress_cb is not None and extracted_bytes - last_notify >= 1048576:
+                                last_notify = extracted_bytes
+                                progress_cb(label, extracted_bytes)
+                    if file_bytes != member.size:
+                        raise IOError(
+                            "文件传输不完整 %s (%d/%d bytes)" % (raw_name, file_bytes, member.size)
+                        )
+                    os.replace(str(tmp_target), str(target))
+                except Exception:
+                    try:
+                        if tmp_target.exists():
+                            tmp_target.unlink()
+                    except OSError:
+                        pass
+                    raise
     if progress_cb is not None:
         progress_cb(label, extracted_bytes)
     return extracted_bytes
@@ -489,7 +512,7 @@ def pull_dataset_session(
     )
     try:
         pulled["dog_bytes"] = _stream_remote_tar(
-            ssh(host, user) + [dog_tar_cmd],
+            ssh(host, user, bulk=True) + [dog_tar_cmd],
             session_out,
             progress_cb=progress_cb,
             label="X30 机器狗数据",
@@ -497,19 +520,39 @@ def pull_dataset_session(
     except Exception as exc:
         errors.append("X30: " + str(exc))
 
-    # 2. Pull AMOV P450 uav_p450 via X30 SSH jump
-    uav_parent = UAV_DATASETS_DIR + "/" + session_id
-    inner_uav = "test -d %s/uav_p450 && tar -C %s -cf - uav_p450" % (
-        shlex.quote(uav_parent),
-        shlex.quote(uav_parent),
-    )
-    uav_jump_cmd = "ssh -o BatchMode=yes -o ConnectTimeout=5 %s %s" % (
+    # 2. Stage AMOV P450 uav_p450 onto X30 SSD via resumable rsync (up to 3 attempts), then stream to host
+    uav_remote_dir = UAV_DATASETS_DIR + "/" + session_id + "/uav_p450/"
+    dog_uav_cache = dog_parent + "/uav_p450"
+    stage_uav_cmd = (
+        "mkdir -p %s && "
+        "for attempt in 1 2 3; do "
+        "  rsync -a --partial --timeout=25 -e 'ssh -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=10' "
+        "  %s:%s %s/ && break; "
+        "  sleep 1; "
+        "done; "
+        "test -f %s/manifest.json"
+    ) % (
+        shlex.quote(dog_uav_cache),
         shlex.quote(uav_host),
-        shlex.quote(inner_uav),
+        shlex.quote(uav_remote_dir),
+        shlex.quote(dog_uav_cache),
+        shlex.quote(dog_uav_cache),
+    )
+    if progress_cb is not None:
+        progress_cb("P450 无线归集至狗端缓存", 0)
+    p_stage = sp.run(ssh(host, user, bulk=True) + [stage_uav_cmd], capture_output=True, timeout=600)
+    if p_stage.returncode != 0:
+        err_stage = p_stage.stderr.decode("utf-8", errors="replace").strip()[-240:]
+        if err_stage:
+            errors.append("P450 无线同步提示: " + err_stage)
+
+    uav_tar_cmd = "test -d %s/uav_p450 && tar -C %s -cf - uav_p450" % (
+        shlex.quote(dog_parent),
+        shlex.quote(dog_parent),
     )
     try:
         pulled["uav_bytes"] = _stream_remote_tar(
-            ssh(host, user) + [uav_jump_cmd],
+            ssh(host, user, bulk=True) + [uav_tar_cmd],
             session_out,
             progress_cb=progress_cb,
             label="P450 无人机数据",
